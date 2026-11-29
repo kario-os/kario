@@ -1,0 +1,223 @@
+package shell
+
+import (
+	"encoding/json"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/kario-os/kario/statefile"
+)
+
+// restarted is c's shell started again on the same phone, the kernel's boot
+// named boot ("" the same boot).
+func restarted(t *testing.T, c *Core, boot string) *Core {
+	t.Helper()
+	if boot != "" {
+		setBootID(t, boot)
+	}
+	c2 := &Core{cfg: c.cfg, log: log.New(io.Discard, "", 0), ev: make(chan func(), 64)}
+	c2.update.slots, c2.update.rauc, c2.update.deltaLog, c2.update.stopFile = c.update.slots, c.update.rauc, c.update.deltaLog, c.update.stopFile
+	c2.powerOverride = c.powerOverride
+	c2.reportUpdate()
+	return c2
+}
+
+func setBootID(t *testing.T, id string) {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "boot_id")
+	_ = os.WriteFile(f, []byte(id+"\n"), 0o644)
+	old := bootIDFile
+	bootIDFile = f
+	t.Cleanup(func() { bootIDFile = old })
+}
+
+// Off the charger with the battery under updateBattery, an install the
+// user starts is refused with what to do; on the charger, or at the
+// threshold, it goes on.
+func TestInstallLowBattery(t *testing.T) {
+	dir := t.TempDir()
+	rauc, calls := fakeRauc(t, dir, "", "")
+	c := updateCore(t, rauc)
+	c.powerOverride = &Power{Level: 15}
+	st, err := installOffer(t, c, "")
+	want := tr.T("The battery is at %d%%: charge it to %d%% or connect the charger to install the update", 15, updateBattery)
+	if err == nil || err.Error() != want || st == nil || st.State != "failed" || st.Error != want {
+		t.Fatalf("at 15%% off the charger: %+v %v", st, err)
+	}
+	if _, err := os.Stat(calls); err == nil {
+		t.Fatal("rauc ran at 15% off the charger")
+	}
+	for _, pw := range []Power{{Level: 15, Charging: true}, {Level: updateBattery}} {
+		c := updateCore(t, rauc)
+		c.powerOverride = &pw
+		if st, err := installOffer(t, c, ""); err != nil || st.State != "installed" {
+			t.Fatalf("%+v: %+v %v", pw, st, err)
+		}
+	}
+}
+
+// An install the phone's restart cut short (RAUC's with it) is told at the
+// next start, once; the shell restarting alone in the same boot, or an
+// install that ended, says nothing.
+func TestInterruptedInstall(t *testing.T) {
+	setBootID(t, "boot-1")
+	dir := t.TempDir()
+	rauc, _ := fakeRauc(t, dir, "", "")
+	c := updateCore(t, rauc)
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	c.update.install = func(string, func(string)) (string, error) { <-hold; return "", io.EOF }
+	c.update.offer = &updateOffer{Version: "0.8.0", URL: "http://x/full.raucb"}
+	c.updateInstall(func(any, error) {})
+	if _, err := os.Stat(c.installingPath()); err != nil || c.update.state != "installing" {
+		t.Fatalf("installing %s, nothing kept: %v", c.update.state, err)
+	}
+	same := restarted(t, c, "")
+	if st := same.updateStatus(); st.State != "idle" || st.Error != "" {
+		t.Fatalf("the shell restarted in the same boot: %+v", st)
+	}
+
+	c.noteInstalling(true)
+	c2 := restarted(t, c, "boot-2")
+	want := tr.T("Installing %s did not finish: the phone turned off or restarted meanwhile. The system is unchanged; install the update again.", "0.8.0")
+	if st := c2.updateStatus(); st.State != "failed" || st.Error != want || st.Slot != "a" {
+		t.Fatalf("after the power cut: %+v", st)
+	}
+	if again := restarted(t, c2, "boot-3"); again.updateStatus().Error != "" {
+		t.Fatalf("told again: %+v", again.updateStatus())
+	}
+	// Installing again clears it.
+	c2.update.install = nil
+	if st, err := installOffer(t, c2, ""); err != nil || st.State != "installed" || st.Error != "" {
+		t.Fatalf("installed again: %+v %v", st, err)
+	}
+	if _, err := os.Stat(c2.installingPath()); err == nil {
+		t.Fatal("kept after the install ended")
+	}
+	if st := restarted(t, c2, "boot-4").updateStatus(); st.State != "idle" || st.Error != "" {
+		t.Fatalf("after an install that ended: %+v", st)
+	}
+}
+
+// A power cut once RAUC had made the new slot primary: the phone starts
+// it, nothing was cut short.
+func TestInterruptedInstallDone(t *testing.T) {
+	setBootID(t, "boot-1")
+	c := updateCore(t, "true")
+	c.update.version = "0.8.0"
+	c.noteInstalling(true)
+	_ = os.WriteFile(filepath.Join(c.update.slots, "boot"), []byte("slot=b\ngood=a\ntries=2\nbooted=b\n"), 0o644)
+	if st := restarted(t, c, "boot-2").updateStatus(); st.Error != "" {
+		t.Fatalf("on the new slot: %+v", st)
+	}
+}
+
+// fullDisk fills the partition dir is on: from now, writing one of the
+// update's records fails as on a full disk (ENOSPC) unless what was
+// removed from dir since makes room for it.
+func fullDisk(t *testing.T, dir string) {
+	t.Helper()
+	used := func() (n int64) {
+		_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+			if fi, ierr := d.Info(); err == nil && ierr == nil && fi.Mode().IsRegular() {
+				n += fi.Size()
+			}
+			return nil
+		})
+		return n
+	}
+	size := used()
+	old := writeUpdateState
+	t.Cleanup(func() { writeUpdateState = old })
+	writeUpdateState = func(path string, data []byte, perm fs.FileMode) error {
+		var had int64
+		if fi, err := os.Stat(path); err == nil {
+			had = fi.Size()
+		}
+		if used()-had+int64(len(data)) > size {
+			return &fs.PathError{Op: "write", Path: path, Err: syscall.ENOSPC}
+		}
+		return old(path, data, perm)
+	}
+}
+
+// On a full data partition the install's records still fit, in the room
+// kept for them while there was some: a restart in the middle of the
+// install is told, and the install that ended keeps its report for the
+// update server.
+func TestInstallFullDataPartition(t *testing.T) {
+	setBootID(t, "boot-1")
+	c := updateCore(t, "true")
+	c.cfg.UpdateURL = "http://x"
+	c.reportUpdate()
+	fullDisk(t, filepath.Join(c.cfg.StateDir, "shell"))
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	c.update.install = func(string, func(string)) (string, error) { <-hold; return "", io.EOF }
+	c.update.offer = &updateOffer{Version: "0.8.0", URL: "http://x/full.raucb"}
+	c.updateInstall(func(any, error) {})
+	c2 := restarted(t, c, "boot-2")
+	want := tr.T("Installing %s did not finish: the phone turned off or restarted meanwhile. The system is unchanged; install the update again.", "0.8.0")
+	if st := c2.updateStatus(); st.State != "failed" || st.Error != want {
+		t.Fatalf("after the power cut on the full partition: %+v", st)
+	}
+
+	c2.update.install = func(string, func(string)) (string, error) {
+		return "", os.WriteFile(filepath.Join(c2.update.slots, "boot"), []byte("slot=b\ngood=a\ntries=3\nbooted=a\n"), 0o644)
+	}
+	if st, err := installOffer(t, c2, ""); err != nil || st.State != "installed" {
+		t.Fatalf("installed: %+v %v", st, err)
+	}
+	var r updateReport
+	if _, err := statefile.ReadJSON(c2.reportPath(), &r); err != nil || r.Version != "0.8.0" || r.Slot != "b" {
+		t.Fatalf("no report kept on the full partition: %+v %v", r, err)
+	}
+
+	// No room is kept where updates do not install.
+	c3 := updateCore(t, "no-such-rauc")
+	c3.reportUpdate()
+	if _, err := os.Stat(c3.updateRoomPath()); err == nil {
+		t.Fatal("room kept without A/B slots")
+	}
+}
+
+// Back on the old slot after the new one's tries were spent, Settings says
+// the update did not start; once, though the report waits for the server.
+func TestRollbackTold(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	c := updateCore(t, "true")
+	c.rememberInstall(updateReport{Version: "0.8.0", Slot: "b", Server: srv.URL})
+	c2 := restarted(t, c, "boot-2")
+	want := tr.T("%s did not start properly, so the phone went back to the system it had before", "0.8.0")
+	if st := c2.updateStatus(); st.State != "failed" || st.Error != want {
+		t.Fatalf("after the rollback: %+v", st)
+	}
+	var r updateReport
+	raw, _ := os.ReadFile(c.reportPath())
+	if json.Unmarshal(raw, &r) != nil || !r.Told || r.Slot != "b" {
+		t.Fatalf("report kept as %s", raw)
+	}
+	if st := restarted(t, c2, "boot-3").updateStatus(); st.Error != "" {
+		t.Fatalf("told again: %+v", st)
+	}
+	// On trial, or marked good: nothing to tell.
+	for _, boot := range []string{"slot=b\ngood=a\ntries=2\nbooted=b\n", "slot=b\ngood=b\ntries=0\nbooted=b\n"} {
+		c := updateCore(t, "true")
+		c.rememberInstall(updateReport{Version: "0.8.0", Slot: "b", Server: srv.URL})
+		_ = os.WriteFile(filepath.Join(c.update.slots, "boot"), []byte(boot), 0o644)
+		if st := restarted(t, c, "boot-2").updateStatus(); strings.Contains(st.Error, "0.8.0") {
+			t.Fatalf("%q: %+v", boot, st)
+		}
+	}
+}

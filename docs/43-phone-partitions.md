@@ -1,0 +1,464 @@
+# 手机的分区：Kario 写哪些、读哪些、绝不碰哪些
+
+> Android 手机上有几十个分区。这里按作用把它们分类，定下 Kario 在每一类上做什么，再说一加 6T 上的两种布局（现在的 userdata 布局和新的 A/B 布局）、板子文件里的分区表、刷机脚本的保护，以及别的手机怎么接上。
+> 状态：设计已定；能在电脑上查的部分已实现：板子文件的分区表和它的检查（`tools/sku.py`）、刷机脚本按分区表刷两种布局（写之前量大小、绝不写本机独有和固件的分区、演练列出要写的）、`phone-abslot` 和 RAUC 的后端 `rauc-abl`、initramfs 按槽挂根，单元测试和对着模拟手机的测试 ✓。A/B 布局的镜像 2026-11-24 第一次构建（构建机的 bt-work），2026-11-27 又构建了几次（[39](39-oneplus-6t.md) §11），2026-11-29 的试用镜像也有一份（`trial-ab`，`gaps/out/011-trial/`），都没开过机，全部**未上真机**；上手机前要查的在 [39](39-oneplus-6t.md) §15，它的第一步（先回 OxygenOS）2026-11-29 没成，`restore` 之后改了（§9，[39](39-oneplus-6t.md) §16.18）。userdata 布局照旧是默认；2026-11-24 起它的启动镜像也带 phone-initramfs，按分区名挂 userdata（[39](39-oneplus-6t.md) §1 为什么），QEMU 上 ✓（`make yocto-userdata-test`），同一天 6T 上 ✓（`d4856a3` 经 phone-initramfs 挂上 userdata，[39](39-oneplus-6t.md) §16.9；之后每一回整机都这样起来）。Android 的新分区机制（AVB、动态分区、Virtual A/B、dlkm 分区）Kario 要哪些，决定在 §7；动态分区（`super`）的构建、initramfs 和 RAUC 这一边 2026-11-29 做了，电脑上的测试 ✓，QEMU 的测试写好了没跑过，**未上真机**（§7.2）；AVB 的 vbmeta（构建、initramfs 在 QEMU 的磁盘上验它、防回滚）2026-11-29 做了，宿主机测试 ✓，QEMU 上**未验证**（§7.1）；锁上的 bootloader、Virtual A/B 和 dlkm 分区**未实现**。自己的产品板从按下电源键到出产线（引导链、救援模式、分区表、产线写什么、用谁的工具）在 §8，是设计，**未实现**。
+
+## 0. 结论
+
+- Android 手机的分区按作用分几类（§1）。Kario 只写自己的几种角色：启动镜像（`boot`）、根文件系统（`root`）、数据（`data`）、持久区（`state`），另外擦掉 Android 的设备树覆盖层（`dtbo`）；验证元数据（`vbmeta`）、`misc`、固件、Android 自己的分区和这台手机独有的数据（EFS、`persist`）一律不写。
+- 每块板子在板子文件里有一张分区表（`[partitions]`：分区名 → 角色，§2）；刷机脚本、initramfs、RAUC、更新包、chroot 套件都从它取名字。别的手机写自己的名字，代码不变。
+- 一加 6T 有两种布局（§3）：**userdata 布局**（现在的做法，默认：整个 userdata 是根文件系统）和 **A/B 布局**（根文件系统在 `system_a`、`system_b`，经 dm-verity 只读；数据在 userdata；RAUC 更新不在运行的那个槽，起不来时 ABL 退回另一个槽）。
+- 6T 的持久区（清除的请求、防盗锁的记录）留在 userdata 上的 `/var/lib/slots`（理由见 §3.4）；自己定分区表的产品板另给一个小的 `state` 分区，和 QEMU 的磁盘一样。
+- 刷机脚本在任何路径上都不写 EFS、`persist`、基带和引导链的分区，板子文件怎么写都一样；写之前先读每个要写的分区多大，镜像放不下就一个字节也不写；演练列出要写的每一个分区（§4）。
+- Android 的新分区机制（§7）：AVB 要（Kario 签的 vbmeta 带启动镜像的哈希和根槽的哈希树，回滚号防降级：构建和 initramfs 这边做了，QEMU 上**未验证**；bootloader 用 Kario 的钥匙锁上要到量产，**未实现**）；动态分区（`super`）只为兼容 Android 10 起出厂的手机（根槽是 `super` 里的逻辑分区，2026-11-29 做了，**未上真机**）；Virtual A/B 以后给存储小的手机做；`vendor_dlkm`、`system_dlkm` 不要。Virtual A/B **未实现**。
+- 自己的产品板（§8）：ROM 和厂商的前几级用熔丝里我们的 OEM 公钥验，我们改的 bootloader 用 Kario 的 AVB 钥匙验系统、管 A/B 槽、只在允许时解锁；没有 recovery 分区，补一个在根槽里的救援模式（从存储卡、U 盘或电脑装更新，存日志）；分区表我们定、产线经 EDL 写；IMEI、射频校准由方案商的工具写进基带，传感器校准由我们的出厂测试写进 `persist`，设备证书由 kario-station 领。除了已有的出厂测试和领证书，都**未实现**。
+
+## 1. Android 手机上有哪些分区
+
+6T 上核对过的分区名和设备号在 [39](39-oneplus-6t.md) §9.1；下表的名字是骁龙 845 一类 A/B 手机常见的，6T 的完整清单要到手机上读（§3.2）。「Kario」一列是 6T 上的做法，「角色」是板子文件里给它的（§2）。
+
+| 分区（例） | 作用 | Kario | 角色 |
+|------|------|------|------|
+| `boot_a`、`boot_b` | bootloader 加载的 Android 启动镜像：内核、ramdisk、命令行；系统即根（system-as-root）的手机上 ramdisk 是 recovery 的 | 写 Kario 的启动镜像，两种布局都带 phone-initramfs：userdata 布局的 ramdisk 里写着布局，A/B 布局的带根的签名 verity 描述（§3.3） | `boot` |
+| `dtbo_a`、`dtbo_b` | Android 的设备树覆盖层，ABL 叠到内核的设备树上 | 擦掉：不擦，ABL 会把它们叠到主线的设备树上，手机停在 fastboot（[39](39-oneplus-6t.md) §5） | `dtbo` |
+| `vbmeta_a`、`vbmeta_b` | Android 验证启动（AVB）的元数据：boot、system、vendor 的哈希和哈希树的描述，带签名 | 不写。解锁的 bootloader 对不上也启动（橙色状态；`boot_a` 里装着 Nura 的那台 6T 就是这样起来的）；别的手机要关掉验证时见 §3.3；A/B 布局的构建做出的 Kario 签名的 vbmeta 也不写（§7.1）；量产的手机反过来写它、锁上 bootloader（**未实现**） | `vbmeta` |
+| `system_a`、`system_b` | Android 的系统（6T 上是系统即根） | userdata 布局不碰；A/B 布局写 Kario 的根槽：ext4 加 dm-verity 的哈希树 | `root` |
+| `vendor_a`、`vendor_b`、`odm` | 厂商的 HAL、库、一部分固件 | 不写、不读：Kario 自带固件包（[39](39-oneplus-6t.md) §10）；留着，回 OxygenOS 时就不用再写 | `android` |
+| `userdata` | Android 的用户数据（加密的） | userdata 布局：整个是根文件系统；A/B 布局：`/var/lib`，数据和持久区 | `data` |
+| `metadata` | Android 10 起元数据加密的密钥 | 6T 上没有（**未核实**） | — |
+| `misc` | bootloader 消息（进 recovery、恢复出厂的命令）；有的手机的 A/B 槽元数据也在这里（展锐，§5） | 不写；6T 的槽在 GPT 属性里，不在这里 | `misc` |
+| `persist` | 传感器、指纹的校准，Wi-Fi 等的出厂数据（ext4），只有这台手机有 | 绝不写；在备份里（[39](39-oneplus-6t.md) §3.5）；以后要用校准时只读拷一份（**未实现**） | `efs` |
+| `modemst1`、`modemst2`、`fsg`、`fsc` | 基带的 EFS：IMEI、射频校准、运营商配置；`fsg` 是出厂的一份，`fsc` 是标记 | Kario 的代码绝不写：rmtfs 把它们交给基带，基带经它读写自己的 EFS；在备份里 | `efs` |
+| `oem_dycnvbk`、`oem_stanvbk` | 一加给基带设置做的备份（从名字看，**未核实**） | 绝不写（在禁写名单里）；不在脚本的备份里，手机上的分区图核实以后再加 | `android` |
+| `modem_a/b`、`dsp_a/b`、`bluetooth_a/b` | 基带、DSP、蓝牙的固件（`modem` 是 vfat，里面还有运营商的 MBN） | 不写、不读：固件来自 Kario 的固件包；VoLTE 要的 MBN 以后可能只读挂上 `modem` 去取（[39](39-oneplus-6t.md) §11.1） | `firmware` |
+| `xbl`、`abl`、`tz`、`hyp`、`aop`、`keymaster`、`cmnlib`、`devcfg`、`qupfw`、`storsec` | SoC 的引导链和 TrustZone：一阶段 bootloader（`xbl` 在两个 UFS LUN 上各一份，按槽切换）、ABL（fastboot 就在里面）、安全世界 | 绝不写；Kario 不做 bootloader（[27](27-usb-typec.md) §4.1） | `firmware` |
+| `devinfo`、`frp`、`keystore`、`cdt`、`ddr`、`ssd`、`param`、`op2`、`reserve*` | bootloader 的解锁状态、Android 的恢复出厂保护、板子的数据、内存的训练结果、一加自己的 | 绝不写（`devinfo`、`cdt`、`ddr` 在禁写名单里）；其余是 Android 的，留着 | `android` |
+| `logdump`、`minidump`、`rawdump` | 崩溃转储（崩溃转储模式 `900e` 写的） | 不写；以后可以只读取出来查崩溃（[41](41-design-gaps.md) §13，**未实现**） | — |
+| `super` | 动态分区：`system`、`vendor`、`product` 都在它里面（Android 10 起出厂的手机） | 6T 上没有；有它的手机：写整个 `super`，Kario 的根槽是它里面的逻辑分区（§5、§7.2） | `super` |
+| `recovery`、`cache` | 不是 A/B 的手机的恢复系统和缓存 | 6T 上没有 | — |
+| `vendor_boot`、`init_boot` | GKI 的手机（Android 12、13 起出厂）把 ramdisk 和厂商的模块从 `boot` 里分出来 | 6T 上没有 | — |
+| `vendor_dlkm`、`odm_dlkm`、`system_dlkm` | 内核模块按谁构建分开放：厂商的在 `vendor_dlkm`、`odm_dlkm`（Android 11 起），GKI 的在 `system_dlkm`（Android 13 起） | 6T 上没有；Kario 的模块都在根槽里，不分（§7.4） | — |
+| RPMB（UFS 的一个 LUN，不是分区） | 防重放的安全存储，TEE 用 | 量产时防盗锁的记录该放在这里（**依赖硬件**，[31](31-lock-and-biometrics.md) §11.4） | — |
+
+## 2. 板子文件里的分区表
+
+`sku/boards/<板子>.toml` 的 `[partitions]`：`layout` 是默认的布局（`userdata` 或 `ab`），`slots` 是谁管 A/B 槽（`abl`：bootloader，记在 `boot_a`、`boot_b` 的 GPT 属性里，高通；`state`：phone-initramfs，记在状态分区里，QEMU 的磁盘），`part` 每个分区一项：名字、角色，`ab = true` 是一对 `_a`、`_b`，`size` 是核实过的字节数（可写可不写）。有 `super` 的板子（动态分区，§7.2）：`super` 分区写上 `size`，根的那一对写 `super = true` 和每个槽的 `size`，是 `super` 里的逻辑分区。表里没列的分区一律不碰。6T 的（节选）：
+
+```toml
+[partitions]
+layout = "userdata"
+slots = "abl"
+part = [
+    { name = "boot", ab = true, role = "boot" },
+    { name = "dtbo", ab = true, role = "dtbo" },
+    { name = "vbmeta", ab = true, role = "vbmeta" },
+    { name = "system", ab = true, role = "root" },
+    { name = "userdata", role = "data" },
+    { name = "misc", role = "misc" },
+    { name = "persist", role = "efs" },
+    { name = "modemst1", role = "efs" },
+    { name = "modem", ab = true, role = "firmware" },
+    { name = "vendor", ab = true, role = "android" },
+]
+```
+
+角色和刷机时做什么：
+
+| 角色 | 是什么 | userdata 布局 | A/B 布局 |
+|------|------|------|------|
+| `boot` | Kario 的启动镜像 | 写 `boot-<机器>.img` | 写 A/B 启动镜像（`phone-image-<机器>.rootfs.abboot`） |
+| `dtbo` | Android 的设备树覆盖层 | 擦 | 擦 |
+| `root` | Kario 的根文件系统，一对槽 | 不碰 | 写根槽映像（`phone-image-<机器>.rootfs.ext4.verity.sparse`） |
+| `data` | Kario 的数据 | 写根文件系统（`phone-image-<机器>.rootfs.ext4.sparse`） | 擦；第一次开机 initramfs 做 ext4 |
+| `state` | Kario 的持久区（有这个分区的板子） | 不碰 | 擦（`slots = "abl"`）；状态分区的出厂内容（`slots = "state"`） |
+| `super` | 动态分区（§7.2）：元数据和根的两个槽 | 不碰 | 写整个 `super` 映像（`phone-image-<机器>.rootfs.super.sparse`），里面的根槽不按名字写（`logical`）；刷机脚本还不写，拒绝这样的表（§4） |
+| `vbmeta`、`misc`、`firmware`、`android` | Android 的 | 不碰 | 不碰 |
+| `efs` | 这台手机独有的 | 不碰；在备份里，只有 `restore-efs` 从核对过的备份写回 | 同左 |
+
+`tools/sku.py check`（`make test` 的一部分）核对：
+
+- `slots`、`layout`、角色都是认得的；名字是字母、数字、下划线，加上槽后缀以后不重名；一对的名字不带 `_a`、`_b`；`boot`、`dtbo`、`root`、`data`、`state`、`vbmeta`、`misc` 各至多一个；根是一对；`slots = "abl"` 要有一对 `boot`，`slots = "state"` 要有 `state`；默认的布局是这些分区放得下的（userdata 布局要 `boot` 和 `data`，A/B 布局要一对 `root` 和 `data`）。
+- 动态分区：`super` 角色至多一个，不是一对，写着 `size`；`super = true` 只能是根的，有它就要有 `super` 分区，有 `super` 分区根就要在里面；根的每个槽写着 `size`（1 MiB 的整数倍），两个槽加上 1 MiB 的元数据放得进 `super`；这样的根不叫 `root`（`root_a`、`root_b` 是 dm-verity 设备的名字）。
+- 禁写名单（`NEVER`）：高通、展锐、联发科手机上放本机独有数据、bootloader 状态、板子数据和固件的分区名（`persist`、`modemst1`、`modemst2`、`fsg`、`fsc`、`oem_dycnvbk`、`oem_stanvbk`、`devinfo`、`cdt`、`ddr`、`xbl`、`abl`、`tz`、`modem`、`dsp`、`bluetooth`……；展锐的 `prodnv`、`miscdata`、`l_fixnv1/2`、`l_runtimenv1/2`、`l_modem`、`uboot`、`sml`、`trustos`……；联发科的 `nvram`、`nvdata`、`protect1/2`、`proinfo`、`seccfg`、`preloader`、`lk`……），带不带槽后缀都算：这样的分区不能有要写、要擦的角色；角色是 `efs` 的必须在名单里。刷机脚本另有一份同样的名单，测试核对两份相同。
+- QEMU 的板子（`slots = "state"`）：分区就是 A/B 磁盘的（`phone-ab.wks.in`），根的一对就是 RAUC 的槽（`system.conf`），改了任一边都报错；有 `super` 的不算，那是 `yocto/qemu-super.py` 的磁盘。
+
+谁从表里拿什么：
+
+| 谁用 | 怎么拿到 |
+|------|------|
+| `yocto/fajita-flash.sh` | `tools/sku.py partitions oneplus-fajita [布局]`：第一行是布局和谁管槽，以后每行一个分区：名字、角色、刷机做什么（write、erase、keep、efs；`super` 里的逻辑分区是 logical）、写哪个镜像 |
+| phone-initramfs | `/etc/phone/partitions.conf`（`phone-sku-partitions` 包，`sku.py gen` 写；bootloader 管槽的板子和有 `super` 的板子装进 initramfs）：`slots=`、`root=`、`data=`、`state=`，有 `super` 的板子还有 `super=`，只解析不执行；没有这个文件就是 QEMU 磁盘的名字 |
+| RAUC | SKU 的 kas 覆盖里的 `PHONE_SLOT_KEEPER`、`PHONE_ROOT_SLOTS`、`PHONE_BOOT_SLOTS`：`rauc-conf` 按它们写 `system.conf`（§3.5）；有 `super` 的板子还有 `PHONE_SUPER`，根槽写 `/dev/mapper/<名字>`（§7.2） |
+| 构建 | 有 `super` 的板子：kas 覆盖里的 `PHONE_SUPER`、`PHONE_SUPER_SIZE`、`PHONE_SUPER_SLOT_SIZE`，`phone-super.bbclass` 按它们做 `super` 映像（§7.2） |
+| 更新包 | 同上：bootloader 管槽时整包和增量包里都带启动槽 |
+| chroot 套件 | `phone.env` 的 `KARIO_PARTITIONS`：`on-phone.sh partitions`（`facts` 里也有一节）列出手机上的每个分区、字节数和板子文件给的角色，再列出板子文件里有、手机上没有的（`super` 里的逻辑分区不是 GPT 分区，不列） |
+
+## 3. 一加 6T
+
+### 3.1 两种布局
+
+| 分区 | userdata 布局（默认） | A/B 布局（**未上真机**） |
+|------|------|------|
+| `boot_a`、`boot_b` | Kario 的启动镜像：内核接设备树、phone-initramfs（按分区名读写挂上 userdata），ramdisk 里写着 `layout=userdata` | A/B 启动镜像：内核接设备树、phone-initramfs、根的签名 verity 描述，命令行带 `phone.layout=ab` |
+| `dtbo_a`、`dtbo_b` | 擦 | 擦 |
+| `system_a`、`system_b` | OxygenOS 的，不碰 | Kario 的根槽：ext4 加 dm-verity 的哈希树，只读 |
+| `userdata` | 根文件系统，读写，第一次开机长满整个分区 | `/var/lib`：数据和持久区，第一次开机由 initramfs 做 ext4 |
+| `vbmeta`、`vendor`、`misc`、固件、EFS、`persist` | 不碰 | 不碰 |
+| 系统更新 | 没有（重刷 userdata） | RAUC 写不在运行的那个槽（根槽和它的启动槽），健康检查以后标好；起不来的新槽，ABL 数完次数退回 |
+
+两种布局用同一个刷机脚本：`fajita-flash.sh flash` 是 userdata 布局，`fajita-flash.sh --layout ab flash` 是 A/B 布局，镜像来自 `KASFILE=yocto/kas/phone-fajita-ab.yml` 的构建（[39](39-oneplus-6t.md) §4、§15）。A/B 布局在手机上试过、[39](39-oneplus-6t.md) §15 的每一项都核对过以前，默认仍是 userdata 布局。
+
+### 3.2 分区多大
+
+文档里没有 6T 各分区的大小（[39](39-oneplus-6t.md) §9.1 只记了名字和设备号），所以这里不写数，到手机上读：
+
+```
+fastboot getvar partition-size:system_a        # fastboot 下：十六进制的字节数；fastboot getvar all 列出全部
+blockdev --getsize64 /dev/disk/by-partlabel/system_a     # 有 udev 的系统里（Nura）
+for d in /sys/class/block/sd*[0-9]; do echo "$(sed -n 's/^PARTNAME=//p' $d/uevent) ${d##*/} $(( $(cat $d/size) * 512 ))"; done   # 哪个内核都行，size 按 512 字节计
+```
+
+chroot 套件的 `on-phone.sh partitions`（`facts` 里也有一节）就是第三条，再标上板子文件给的角色、列出板子文件里有而手机上没有的。刷机脚本在写之前自己读要写、要擦的每个分区（第一条），镜像放不下就停。
+
+要放下的：根槽映像是 ext4 加哈希树，2026-11-18 的构建 ext4 是 684 MiB，哈希树约多 0.8%（每 4 KiB 一个 32 字节的哈希，加上几层上级），QEMU 给每个槽 1 GiB 留余量；A/B 启动镜像是 15.2 MiB 的启动镜像加上 initramfs（解压后约 16 MB，压缩后多大**没量**）。`system_a` 原来放 OxygenOS 的系统，`boot_a` 放 OxygenOS 的启动镜像，应该都够，**未核实**。
+
+### 3.3 启动：ABL 选槽，initramfs 挂根
+
+- ABL 看 `boot_a`、`boot_b` 的 GPT 属性（每项属性的第 6 个字节：优先级、活动、剩余次数、成功、不可启动），启动活动的那个槽；没标成功的每次启动扣一次（共 7 次），用完标为不可启动、换另一个槽。这是照高通公开的 ABL 源码读的，一加的 ABL 不公开，**未核实**。
+- A/B 启动镜像的命令行也带 `root=`（`root=/dev/dm-0`，正是 initramfs 打开的 dm-verity 设备）：有它，一加的 ABL 不加 `skip_initramfs`、`ro init=/init` 和槽后缀，可照样追加自己的 `root=PARTUUID=<Android 的 system 分区>`（2026-11-24 在 6T 上读到的，[39](39-oneplus-6t.md) §1）；initramfs 不看 `root=`。没有 `androidboot.slot_suffix`，`phone-abslot booted` 读 GPT 里活动的那个槽（kario-bsp 的 `tests/abslot-test.py` 用那次 ABL 给的命令行测过）。
+- userdata 布局（2026-11-24 起）：启动镜像的 ramdisk 前面是一个写着 `layout=userdata` 的小 cpio（`/etc/phone/layout`，phone-bootimg），后面是同一个 phone-initramfs。initramfs 按板子的 `partitions.conf` 的 `data=`（6T 是 `userdata`）在 sysfs 里按分区名找（最多等 30 秒），不跑 fsck、读写挂上 ext4，`switch_root` 到 `/sbin/init`；命令行的 `root=`、`init=`、`ro`、`skip_initramfs` 都不用，整条命令行和它的决定写进内核日志。分区上不是 ext4、没有 `/sbin/init`（还是 Android 或 Nura 的数据）时 10 秒后重启，从不格式化它。
+- initramfs（`slot-init`；板子的 `partitions.conf` 写着 `slots=abl`）取这个槽的根分区（`system_<槽>`），用启动镜像里的描述验签名、经 dm-verity 只读挂上。根槽和它的启动镜像总是一起写（刷机脚本、RAUC 的父子槽），描述就是和这个内核一起构建的根文件系统的，内核也只加载用那个构建目录的密钥签名的模块（[39](39-oneplus-6t.md) §8.3），所以每个槽自己是一致的。
+- 验不过、挂不上：10 秒后重启，ABL 扣这个槽的次数，用完换另一个槽；initramfs 自己不改 GPT 属性，所以 `fastboot boot` 只在内存里试一个 A/B 启动镜像时也不会写手机。
+- 数据：userdata 上没有文件系统（刷机擦了，或者 `fastboot -w`）时做一个 ext4；有 ext4 就挂上；是别的文件系统（Android 的 f2fs）就不碰，`/var/lib` 只读。根槽验过以后才碰 userdata：槽里还是 Android 的系统时，`fastboot boot` 试 A/B 启动镜像不会动 userdata。
+- 然后把槽的状态照 QEMU 磁盘的格式写进 `/var/lib/slots/boot`（`phone-abslot slots`：下次启动哪个槽、哪个是好的、剩几次、这次启动的是哪个），把这个槽的描述拷成 `/var/lib/slots/rootfs_<槽>.verity`：Shell 的「系统更新」和增量包的钩子照旧从那里读。
+- `vbmeta`：解锁的 6T 上 Kario 不写它，Android 的 vbmeta 和 Kario 的 boot 对不上，ABL 照样启动（Nura 的安装也不碰它）。别的手机的 bootloader 不肯时，刷一个关掉验证的 vbmeta（`fastboot --disable-verity --disable-verification flash vbmeta_a <空的 vbmeta>`，用 avbtool 做）：**未实现**，要的时候在分区表里给 `vbmeta` 一个要写的角色。量产的手机正相反：写 Kario 签名的 vbmeta、锁上 bootloader（§7.1）。A/B 布局的构建做出的 vbmeta 在 6T 上也不写（§7.1）。
+
+### 3.4 持久区：留在 userdata 上
+
+决定：6T 的持久区（`/var/lib/slots`：清除的请求、防盗锁的记录、RAUC 的状态、增量包的检查点、槽的状态）是 userdata 上的一个目录，不另占分区。理由：
+
+1. 6T 的 bootloader 谁都能解锁，任何分区都能 `fastboot erase`：单独的分区只挡得住 `fastboot -w` 和重刷 userdata，挡不住认真的小偷（[31](31-lock-and-biometrics.md) §11.4 的威胁表；真要挡得靠锁住的 bootloader 和 RPMB，**依赖硬件**）。
+2. 6T 的分区表里没有 Kario 能占的空分区：要么改 LUN 0 的 GPT、从 userdata 切一块出来（这台唯一的测试机、MSM 工具和回 OxygenOS 都多一层风险），要么占 Android 的分区（`frp`、`misc`、`vendor_b`……回 OxygenOS 要用它们）。
+3. 启动不再依赖它：根槽的描述在启动镜像里（§3.3），userdata 清掉了只丢数据和持久区里的记录，手机照样起来、重新做数据分区。
+
+后果：重刷 6T 的 userdata 或 `fastboot -w`，防盗锁的记录跟着没了（和现在一样，[31](31-lock-and-biometrics.md) §11.5）；Kario 自己的恢复出厂设置不碰 `/var/lib/slots`（`phone-wipe.service` 只清空 `phone`、`iwd`、`bluetooth`）。自己定分区表的板子在表里给一个 `state` 分区（16 MB，ext4，和 QEMU 的一样）：initramfs 把它挂在 `/var/lib/slots`，恢复出厂时重做整个数据分区（`wipe_format`），两条路代码里都有。
+
+### 3.5 系统更新
+
+照 [25](25-system-update.md) 的整套做，换了两样：槽由 ABL 管，根槽带着它的启动槽。
+
+| RAUC 要的 | `rauc-abl`（`phone-qcom-rauc` 包）做的 |
+|------|------|
+| `get-primary` | `phone-abslot slots` 的 `slot`：活动且可启动的那个槽 |
+| `set-primary <槽>` | `phone-abslot set-active <槽>`：照 ABL 的 `fastboot set_active`，这个槽活动、优先级 3、7 次、未成功；另一个不活动、优先级 2，成功的标记留着 |
+| `get-state <槽>` | `phone-abslot get-state <槽>`：成功且可启动是 good |
+| `set-state <槽> good` | `phone-abslot mark-good <槽>`（健康检查以后，`phone-ota-good`） |
+| `set-state <槽> bad` | `phone-abslot mark-unbootable <槽>`（写槽之前） |
+| `get-current` | initramfs 写下的 `booted`：`set-primary` 改了活动标记以后，GPT 就说不清正在运行的是哪个了 |
+
+- 每次改完，`rauc-abl` 把槽的状态重新写进 `/var/lib/slots/boot`。
+- `system.conf` 由 `system-abl.conf.in` 生成：`rootfs.0`、`rootfs.1` 是板子的根对（6T 是 `system_a`、`system_b`），`boot.0`、`boot.1` 是启动对，父槽是对应的根槽。整包和增量包里都带 A/B 启动镜像，RAUC 原样写（增量包里的启动镜像也是整个的，多大**没量**）。
+- userdata 布局里 `phone-qcom-abslot.service` 一开机就标成功（标 GPT 里活动的那个槽：ABL 不给槽后缀，§3.3；它等 udev 建好 `/dev/disk/by-partlabel/boot_a` 再跑）；A/B 布局里它不起（`phone.layout=ab`），由健康检查（`phone-ota-good`）标：起不来的新槽才会被 ABL 退回。
+- 和 QEMU 的不同：次数是 ABL 的 7 次（QEMU 是 3 次）；验不过时 initramfs 不能当场换槽（换槽就要换启动镜像，那是 ABL 的事），而是重启，让 ABL 扣次数。
+
+### 3.6 留给 Android 的
+
+- EFS（`modemst1`、`modemst2`、`fsg`、`fsc`）：rmtfs 按名字把它们交给基带，基带经它读写自己的 EFS；Kario 自己的代码和刷机脚本都不写。tqftpserv 把固件文件交给基带和 DSP，文件来自 Kario 的固件包，不读 `modem` 分区。
+- `persist`：校准。Kario 现在不读（传感器、指纹没做，[39](39-oneplus-6t.md) §11）；以后只读挂上、拷一份（[41](41-design-gaps.md) §15 第 3 条）。
+- 固件分区、`vendor`、`vbmeta`、`misc`、`frp`、`devinfo`：Android 的，刷机留着；回 OxygenOS 时两种布局一样，把同一个 OxygenOS 包的 `vbmeta`、`boot`、`dtbo`、`vendor`、`system` 写进两个槽，userdata 写空的 ext4，固件分区不写（[39](39-oneplus-6t.md) §9）。
+
+## 4. 刷机脚本不写什么
+
+- 写、擦的只是分区表里角色要写（`boot`、`root`、`data`）和要擦（`dtbo`；A/B 布局的 `userdata`）的分区。脚本的 fastboot 包装（`fb`）对每个 `flash`、`erase` 再核对一遍，表里不让改的、禁写名单里的一律拒绝。`restore` 另有自己能写的一组（两个槽的 `vbmeta`、`boot`、`dtbo`、`vendor`、`system` 和 `userdata`），每个都要在分区表里、不在禁写名单里。`fastboot -w`、`fastboot format` 一律拒绝：它们用电脑上的 `mke2fs` 做文件系统，没有 Android 版的就在擦掉 userdata 以后失败（[39](39-oneplus-6t.md) §9）。
+- 禁写名单在脚本里另有一份（`NEVER`，和 `tools/sku.py` 的相同，测试核对）：分区表把 `persist`、`modemst1`、`fsg`、`modem_a` 这类分区写成要写、要擦的角色时，脚本在写任何东西以前拒绝，演练也拒绝。`restore-efs` 只写表里角色是 `efs` 而且在名单里的分区，只从核对过的备份写。
+- 写之前先读要写、要擦的每个分区的大小（`fastboot getvar partition-size:<名字>`）：手机上没有这个分区，或者镜像（sparse 镜像按展开后的大小算）放不下，一个字节也不写。
+- 演练（`-n`）不用手机：先列出每个要写的分区、写哪个文件、多大、要和什么比，要擦的、不碰的、本机独有的分区，再列出每条 fastboot 命令。
+- 两种布局刷完后、`test` 启动前都 `fastboot --set-active=<现在的槽>`：ABL 记下的不可启动清掉（2026-11-24 那台 6T 上，连续起不来的槽被标成不可启动以后，连 `fastboot boot` 都是 `Load Error`），这个槽重新数 7 次、「成功」标记清掉，起不来时 ABL 会换到另一个槽；用现在的槽，固件的槽就不换。`restore` 写完后先设另一个槽、再设要起的槽，两个槽都有 7 次。
+- 刷机在备份目录里记下布局（`kario.txt`，不在 `SHA256SUMS` 里）；`restore` 两种布局写的一样，写完删掉它。
+- 分区表里有 `super`（动态分区，§7.2）的，脚本现在一律拒绝，演练也拒绝：它还不会写 `super` 映像。
+
+## 5. 别的手机
+
+| 机型 | 引导 | 槽谁管 | 根槽放哪 | 现状 |
+|------|------|------|------|------|
+| 一加 6T（骁龙 845，Android 9 出厂） | ABL，Android 启动镜像 | ABL（GPT 属性） | `system_a`、`system_b` | 写好了，**未上真机** |
+| 一加 6（骁龙 845） | 同上 | 同上 | 同上 | 板子还没有 Yocto 机器和分区表，**未实现** |
+| 骁龙 662 / 460 的手机（Android 10、11 出厂） | ABL | ABL | 没有物理的 `system_a`：`system` 在 `super` 里（动态分区）。Kario 的 `system_a`、`system_b` 是 `super` 里的逻辑分区：构建写整个 `super`，initramfs 照它的元数据建 dm-linear（§7.2） | 动态分区做了（2026-11-29，电脑上的测试 ✓），**未上真机**；板子文件还没有 `[partitions]`，刷机脚本还不写 `super` |
+| 展锐 T610（Android 10、11） | SPL 和 U-Boot，Android 启动镜像 | U-Boot：AOSP 的 `bootloader_control` 在 `misc` 里 | 同上（`super`） | **未实现**：`slots` 只认 `abl`、`state`（`super` 那一边同上一行）；展锐的 NV 分区（`prodnv`、`l_fixnv1`……）已在禁写名单里 |
+| KaiOS 手机（[24](24-sku-framework.md) §7） | LK 或 lk2nd | 没有 A/B | userdata 里再分（[24](24-sku-framework.md) §7.3） | **未实现** |
+| 自己的产品板（§8） | 我们改的厂商 bootloader（ABL、U-Boot），Android 启动镜像 | bootloader（ABL 的 GPT 属性，U-Boot 的 `misc`）；不用 initramfs 管槽（`state`）：锁着时 AVB 验的是 bootloader 选的那个槽（§8.2） | 自己定（§8.5）：`rootfs_a/b` 或 `system_a/b`，再加 `state`、`data`；量产时加 Kario 签名的 `vbmeta_a/b`（§7.1） | 分区的样子和 QEMU 的磁盘一样 ✓（QEMU，那里槽由 initramfs 管）；QEMU 磁盘的 vbmeta 在状态分区里（§7.1）；`vbmeta_a/b` 分区、验它的 bootloader 和产品板**未实现** |
+
+## 6. 验证
+
+| 测试 | 测什么 |
+|------|------|
+| `tools/sku_test.py`（`PartitionsTest`） | 6T 在两种布局里写、擦什么；分区表的每条规则各有一个写错的例子（禁写名单里的分区当数据、当根、被擦，`efs` 不在名单里，重名，带后缀的一对……）；kas、`partitions.conf`、`phone.env` 里的值；QEMU 的板子和 wic、RAUC 的名字一致；`system-abl.conf.in` 填上 6T 的名字；脚本里的禁写名单和 `sku.py` 的相同；动态分区：`super` 的每条规则各有一个写错的例子，计划、kas、`partitions.conf`、`phone.env` 里的值，`rauc-conf.bbappend` 的 `do_install` 真跑一遍，根槽成了 `/dev/mapper/<名字>` |
+| `yocto/fajita-flash-test.py` | 模拟的 6T（假的 fastboot 报分区大小）：userdata 布局照旧；A/B 布局写的、擦的正好是那几个，最后 `--set-active`；每个要改的分区在第一次写以前量过；槽太小、少一个分区、userdata 太小都在写以前拒绝；分区表把 `persist`、`modem_a`、`fsg` 列成要写或要擦的，拒绝（演练也拒绝）；演练列出要写什么；布局和镜像对不上拒绝；两种布局的 `flash`、`test` 都把当前槽设为活动，ABL 标成不可启动、拒绝 `fastboot boot`（`Load Error`）的槽之后又起得来；启动镜像不带 initramfs（2026-11-24 以前的）、ramdisk 里没写 userdata 布局或没有 A/B 的根描述，拒绝；每个镜像按 `-S 64M`（`--chunk`）分块下载，丢掉 100M 以上一次下载的模拟手机照样写得进，`--chunk 512M` 写不进；备份里缺 `boot`、`dtbo` 时提醒。`restore`（[39](39-oneplus-6t.md) §9）：模拟的 ABL 数次数、退到另一个槽，模拟的 OxygenOS 只在一个槽的五个分区是一个版本、userdata 有 ext4（或空着而 fstab 说 `formattable`）时起来，`fastboot -w` 像 Debian 的 platform-tools 那样擦了才失败；以前的做法在上面像报告 011 那样起不来，现在的从跑过这个版本的槽起来，两种布局都是；没有 `--stock`、少一个镜像、两个包混着、哈希树是 0、`vbmeta.img` 描述别的分区、只有 f2fs、要 ext4 而没有 `mke2fs`，都在写以前拒绝（演练也是）；从不 `fastboot -w`、`format`；有 `super` 的分区表拒绝（演练也拒绝） |
+| `yocto/super-test.py` | `phone-lpmake.py` 写的 `super`：和 AOSP 的 `lpmake` 逐字节相同（lpmake 做的两个映像的 SHA-256），读回来一样，主的几何信息、元数据坏了用备份，校验和、版本、表的边界、条目大小不对的拒绝，PATH 上有 `lpdump` 时它也读得懂；`phone-super.bbclass` 的命令照 bitbake 那样跑（用 kas 覆盖给的变量）；`slot-super` 对着假的 sysfs 和一个照内核那样建设备的 `dmsetup`：表和 `phone-lpmake.py table` 的一样，设备里正是那个槽，用备份，元数据都坏了、区段超出分区、没有这个逻辑分区、`dmsetup` 失败时不建；整个 `slot-init` 在假的根上跑：bootloader 管槽（槽 b）和状态分区管槽（`qemu-super.py` 的磁盘，槽 a、b）都经 dm-verity 起到 `switch_root`，没有 `super` 的 6T 照旧，2026-11-29 以前的 initramfs 在这两块板子上找不到根（重启、停在 shell）；有 root、`losetup`、`dmsetup` 时对着 loop 设备用内核的 device mapper 再跑一遍（否则跳过） |
+| `make yocto-super-test`（QEMU，`qemu-super.sh`） | A/B 磁盘的两个根槽搬进一个 `super`（`qemu-super.py`）：initramfs 建好两个 dm-linear，槽 a、槽 b 各起一次，都过自测的第一个用例。写好了，**没跑过** |
+| kario-bsp 的 `tests/abslot-test.py` | `phone-abslot` 的 `booted`、`slots`、`set-active`、`mark-unbootable`、`get-state`、`mark-good <槽>`，在 512 和 4096 字节扇区的 GPT 磁盘镜像上：两份 GPT 都改、CRC 对、别的字节不变、演练不写、不认的参数拒绝；用 6T 的 ABL 给 Kario 的命令行（没有槽后缀），`booted`、`mark-good` 取活动的槽 |
+| `tools/slots_test.py`（`SlotAbl`、`UserdataLayout`）、kario-bsp 的 `tests/rauc-abl-test.py`（`AblSlots`） | RAUC 经 `rauc-abl` 在 GPT 磁盘镜像上：装到 B、健康以后留在 B；B 从没健康过，7 次以后（照源码读的 ABL 模型）退回 A；写之前标坏的槽不启动；改了活动标记以后 `get-current` 仍是正在运行的槽。initramfs 读 `partitions.conf`（只解析不执行），判断数据分区上有没有文件系统、只在空的分区上做 ext4。userdata 布局：在 sysfs 里按分区名找数据分区（等它出来），读写挂上，另一个分区（`root=` 指的）有根文件系统也不管；不是 ext4、没有 `/sbin/init` 的不挂，从不格式化；整条命令行分段写进日志（每行不过 1024 字节） |
+| `make yocto-userdata-test`（QEMU） | 4096 字节扇区的 SCSI 盘上摆着 6T 的分区名，`userdata` 里是镜像的根文件系统（加上 6T 的 `/init` 和 fstab 的 `/` 行），命令行末尾模拟 ABL 追加的 `root=`：经 initramfs 都起来、过了自测的第一个用例；不带 initramfs 时追加的 `root=` 让内核挂错分区或一直等（[39](39-oneplus-6t.md) §8.2） |
+| `tools/phone_chroot_test.py` | `on-phone.sh partitions`：手机上的分区、字节数、板子文件给的角色，板子文件里有、手机上没有的 |
+| `ota/avb`（Go） | vbmeta 的解析和验签（§7.1），Go 做的和 avbtool 做的映像：头、辅助块、签名里改一个字节，别的钥匙签的、没签名的、标记里关掉验证的，截断的、长度和偏移乱写的都拒绝（还有模糊测试）；avbtool 的哈希树和 veritysetup 格式的一样（root digest 相同）；公钥的几种写法；存最小回滚号的文件 |
+| `cmd/phone-avb`、`tools/slot_avb_test.py` | initramfs 的检查（§7.1），vbmeta 都是构建用的 `phone-avb.py` 拿 avbtool 做的：`slot-init` 打开槽的那一段对着模拟的状态分区（veritysetup 和 mount 是记录调用的替身），好的打开；改过的、别的钥匙签的、别的构建的、回滚了的、存着最小值时没有 vbmeta 的、最小值的文件坏了的都拒绝，不调 veritysetup；vbmeta 以前写的槽照旧打开；好的槽提高最小值，之后旧的拒绝；描述先验；bootloader 管槽的那条路不看 vbmeta。9 个里 7 个在旧的 `slot-init` 上不过 |
+| `yocto/avb-test.py` | 构建用的 `phone-avb.py`：原样的 avbtool 做出 vbmeta、`verify_image` 过；改过的启动镜像、改过的树、别的构建的描述、没有钥匙都让构建停下；版本到回滚号 |
+| `cmd/phone-ota-delta`（`TestVerityHook`、`TestDeltaHook`） | 包的钩子：写槽以前删掉这个槽旧的 vbmeta，写好以后放上包里的；另一个槽的不动；不带 vbmeta 的包、装失败的都不留 vbmeta |
+| `scripts/yocto-check.py` | 新的配方、类、脚本（shellcheck） |
+
+没有测试跑过的：`phone-avb.bbclass`、`avbtool-native`、两个 kas 文件里的 `vbmeta`、更新包里带的 vbmeta 都没构建过，QEMU 上为它加的两段（[25](25-system-update.md) §3）没跑过，都**未验证**；`slot-init` 里 A/B 的那一段整体（只查了语法和 shellcheck，它用到的几样各有测试；userdata 布局的那一段在 QEMU 上跑过）；更新包里的启动槽（6T 的更新包照 `phone-bundle.bb` 带上它，2026-11-27 构建过一个：008 的试用 A/B 镜像的，[39](39-oneplus-6t.md) §11；2026-11-29 又一个，011 的 `trial-ab`；包里有什么没拆开看过，也没装过）；`phone-abboot.bbclass`、`phone-fajita-ab.yml`、`rauc-conf` 生成的 `system.conf` 2026-11-24 起构建过多次，镜像没开过机；动态分区：`phone-super.bbclass` 没在 bitbake 里构建过（它的命令在 `super-test.py` 里跑过），`make yocto-super-test` 没跑过，initramfs 里的 `dmsetup`（meta-oe 的 lvm2 打在 `libdevmapper` 包里）没在构建里核对过；手机上的一切。
+
+## 7. Android 的新分区机制：Kario 要哪些
+
+> 状态：决定了（2026-11-26，负责人问 Kario 要不要现代安卓的这几样）；AVB 的 vbmeta 和 initramfs 对它的检查 2026-11-29 做了（§7.1，QEMU 上**未验证**），动态分区 2026-11-29 做了（§7.2，**未上真机**），锁上的 bootloader、Virtual A/B 和 dlkm **未实现**；6T 上的做法（§3）不变。
+
+| 机制 | 安卓用它做什么 | Kario |
+|------|------|------|
+| AVB（`vbmeta`，链式验证） | bootloader 验 vbmeta 的签名，再按里面的描述验 boot、dtbo、system……；回滚号防降级 | **要**：vbmeta 和 initramfs 的检查做了，锁上的 bootloader 量产时做（§7.1） |
+| 动态分区（`super`） | `system`、`vendor`、`product` 这些逻辑分区放在一个 `super` 里，大小可以互相让 | **只为兼容**：Android 10 起出厂的手机上把 Kario 的槽放进 `super`；自己的产品板不用（§7.2）；2026-11-29 做了 |
+| Virtual A/B | 每个分区只留一份，更新写进快照，新系统起来以后合并 | **以后给存储小的手机做**（§7.3） |
+| `vendor_dlkm`、`system_dlkm` | 内核模块按谁构建、谁签名分进不同的分区 | **不要**（§7.4） |
+
+### 7.1 AVB：vbmeta 已做，锁上 bootloader 量产时
+
+> 状态（2026-11-29）：构建出 Kario 签名的 vbmeta，phone-initramfs 在 QEMU 的磁盘上打开根槽以前验它（签名、根槽的哈希树描述、回滚号）：已实现，宿主机测试 ✓；QEMU 的系统更新测试为它加了两段，**未验证**（还没在 QEMU 上跑过）。6T 的构建也做 vbmeta，不写到手机上。bootloader 验 vbmeta（锁上的手机）**未实现**。
+
+以前的链：启动镜像里带着根槽的签名 verity 描述和验它的 CA 证书，phone-initramfs 验描述的签名，dm-verity 守着根槽（§3.3，[25](25-system-update.md) §0）。可启动镜像本身没人验：6T 的 bootloader 解锁着（橙色状态），换一个自己的 boot（连同里面的 CA 证书）就绕过了整条链（[25](25-system-update.md) §4 的「引导链」）。产品上信任的根是厂商的 bootloader（高通的 ABL、联发科的 LK），它们讲的就是 AVB，所以 Kario 照它做，不另做一套：
+
+- **vbmeta 里有什么**（`phone-avb.bbclass` 的镜像类型 `vbmeta`，`yocto/meta-phone/files/phone-avb.py` 调 avbtool 做）：
+  - 根槽的哈希树描述：avbtool 对根槽映像的数据（`hash_offset` 以前的部分）重算哈希树，用 phone-verity 的盐。avbtool 的树和 veritysetup 的（格式 1、没有超级块、上层在前）逐字节一样，所以描述里的 root digest 就是 verity 描述的 root hash，树的位置（`tree_offset`）就是 `hash_offset`；构建时核对这两样，`ota/avb` 的测试也拿 avbtool 做的映像核对过。不带 FEC（槽没有，dm-verity 也不用）。根槽自己不加 AVB 的尾部：RAUC 和增量包写的槽，布局不变。
+  - 启动镜像的哈希描述，只在有 A/B 启动镜像（`phone-abboot`）的构建里（6T）：avbtool 在启动镜像的副本上 `add_hash_footer`，只取它的描述；写到手机上的启动镜像不带尾部（libavb 按描述里的 `image_size` 读分区开头那么多字节）。
+  - SHA256_RSA4096，Kario 的 AVB 密钥签名；回滚号是发布版本的（下面）。
+  - 构建时 `avbtool verify_image` 对着根槽映像和启动镜像验一遍（签名、哈希、整个哈希树），再核对 root digest、盐和大小都是 verity 描述的；对不上构建就停。
+- **包含的描述，不用链式分区**：一把钥匙签一个 vbmeta，boot 的哈希和根槽的哈希树直接放在里面。链式分区（`chain_partition`）让 boot 或根槽带一个自己签名的 vbmeta 尾部，好处是那个分区单独换时不用换顶层的 vbmeta；可 Kario 的启动槽和根槽总是一起写（刷机脚本、RAUC 的父子槽，§3.3），省不下什么，反倒多一把钥匙、一个回滚号的位置，根槽还要加尾部（RAUC 的块哈希索引、增量包的应用器都按现在的布局写槽），厂商的 bootloader 认不认链式分区也要另试。2026-11-26 定的是 vbmeta 里不放根槽的哈希树、根槽只接在启动镜像里的签名描述后面；现在两样都有，initramfs 核对它们说的是同一个 root hash，dm-verity 的表照旧从签名的 verity 描述来，那时的理由 1、3 仍然成立；理由 2（initramfs 要带 libavb）换成了一个小的 Go 解析器（`ota/avb`：只认用到的描述，照 libavb 的规则查每个长度和偏移）。
+- **phone-initramfs 验它**（`slot-avb`，`phone-avb check`）：状态分区里每个槽一个 `vbmeta_<槽>.img`；`veritysetup open` 以前：
+  1. 签名：只认 Kario 的 AVB 公钥（`/etc/phone/avb.pub.pem`，和镜像一起构建）；没签名的、算法不认的、标记里关掉了验证的（avbtool 的 `--set_hashtree_disabled_flag`、`--set_verification_disabled_flag`）都拒绝；头和辅助块的哈希、RSA 签名都要对。
+  2. 回滚号不小于状态分区里存的最小值（`/state/rollback_index`，一行 `rollback_index=<数>`）。
+  3. 根槽（`rootfs`）的哈希树描述正好一个，而且就是这个槽的 verity 描述：root hash、盐、数据块数、树的位置都一样。vbmeta 是又一道签名加上回滚号，不是另一条打开槽的路。
+  4. 给了 `-image` 时核对哈希描述（给以后验启动分区用；QEMU 的磁盘没有启动分区）。
+  哪一样不过，都和描述验不过一样：当场换回好的那个槽（[25](25-system-update.md) §1），原因写进内核日志（`phone-initramfs: slot a: vbmeta: …`）。没有 vbmeta 的槽，存着的最小值还是 0 时照旧只用 verity 描述（vbmeta 以前写的槽、旧构建的更新包、QEMU 的发布版测试里起旧磁盘），大于 0 就拒绝。存最小值的文件坏了（不是一行 `rollback_index=<数>`）时，带 vbmeta 的槽一律拒绝：宁可起不来，也不当成 0。
+  QEMU 上内核和 initramfs 是外面传进去的，谁也不验它们：这里验的是根槽和回滚号，整条链要 bootloader 先验 boot（量产时，下面）。
+- **防回滚**：回滚号由发布版本算：`主 × 1000000 + 次 × 1000 + 补丁`（`1.2.3` 是 `1002003`；预发布版和正式版一样，开发构建是 0；哪一段过了 999 构建就停）。每个发布版都加（以前**未定**的这样定：版本只增不减，号跟着增，不用另记）。initramfs 打开「好」的那个槽（状态里 `good=` 是它）时把存着的最小值提到它的回滚号；试用中的新槽不提，所以健康检查以前退回旧槽照样起得来（AVB 的建议就是这样）。退回总是退到好的那个槽，它的号已经算进最小值里，不会因此起不来。提的时候写不进（状态分区满了）不拒绝这个槽，日志里说一句。
+  最小值存在状态分区里，不是防重放的存储：拿着关了机的手机、能写磁盘的人可以把它改回 0，再写进一个旧的、签名对的槽。它挡的是装错包、在线的降级和只能写槽的人；真正的防回滚要 bootloader 把值放进 RPMB（高通）一类防重放的存储（**依赖硬件**，**未实现**）。
+- **更新包带上 vbmeta**：状态分区管槽的板子（QEMU）的整包，和目标是这个构建的映像的增量包，多带一个文件 `<镜像>.vbmeta`。包的钩子（`verity-hook`、`delta-hook`）写槽以前删掉这个槽旧的 `vbmeta_<槽>.img`（和旧描述一起），写好了先放 vbmeta（写 `.new` 再改名），再放描述。它不是 RAUC 的槽：已经在跑的旧系统的 `system.conf` 里没有 vbmeta 这一类槽，RAUC 遇到包里有它没有的槽类的映像就拒装，从旧版本来的更新就断了；QEMU 的磁盘也没有 vbmeta 分区，和描述放在一起最自然。不带 vbmeta 的包（旧的构建）装完，那个槽没有 vbmeta，最小值大于 0 时起不来，防回滚要的正是这样。bootloader 管槽的板子（6T）的包不带：手机上不写 vbmeta（下面）。有 `vbmeta_a/b` 分区、bootloader 验它的产品板要给 RAUC 加一对子槽（父槽是根槽）：**未实现**。
+- **密钥**：开发时每个构建目录一把（`yocto/ota-keys.sh` 生成 `avb.key.pem`、`avb.pub.pem`，4096 位 RSA，和模块密钥一样不进 git），`PHONE_AVB_KEY` 换成产品的。产品的 AVB 密钥放在哪、谁管，内部的密钥策略里还没有这一项，要负责人加；`ota-keys.sh` 给缺这把钥匙的密钥目录都生成一把，产品的也一样，所以第一次做产品构建以前要先放进产品的钥匙。HSM 签名（avbtool 的 `--signing_helper`）**未实现**。
+- **avbtool**：AOSP `external/avb` 的 `avbtool.py`（提交 `761178607206`，MIT 许可，文件头里写着）原样放在 `yocto/meta-phone/recipes-devtools/avbtool/files/`，`avbtool-native` 配方只装这个脚本（要 python3、openssl）；只在构建机上跑，不进镜像。手机上验 vbmeta 的是 `phone-avb`（`phone-fw-avb` 包，进 initramfs，约 3 MB）。
+- **6T**：A/B 布局的构建也做 vbmeta（`phone-fajita-ab.yml`：启动镜像的哈希和 `system` 的哈希树，检查同上），刷机脚本不写它，更新包不带它，initramfs 在 bootloader 管槽的那条路上（`slot-abl`）也不验它：解锁的 ABL 是橙色状态，vbmeta 对不上照样启动（AOSP 的设备状态文档；`boot_a` 里装着 Nura 的那台 6T 就是这样起来的），而 bootloader 不验 boot 时，initramfs 自己验 vbmeta 也挡不住换掉的 boot。6T 的 ABL 认不认 `avb_custom_key`：社区的报告说认（XDA 上 2020 年的一篇指南：自己签名的 LineageOS 17.1，在一加 6 和 6T 上 `fastboot flash avb_custom_key` 再 `fastboot oem lock`，开机是黄色的「Custom OS」；avbroot 的支持设备列表里一加 6、6T 也是用户报告能锁上，2025 年又有人确认），我们没试，**未验证**。就是认，现在的 vbmeta 也锁不了它：那篇指南说锁上以后 vbmeta 要有 `system`、`vendor`、`boot`、`dtbo` 每一个的描述，缺一个就是红色的损坏警告、停下；Kario 擦了 `dtbo`，`vendor` 还是 OxygenOS 的。锁错了只能再解锁（清空 userdata）。所以 Kario **绝不给 6T 重新上锁**（[39](39-oneplus-6t.md) §9），也不写它的 vbmeta。
+- **U-Boot 的 AVB**：QEMU 上不做。QEMU 的测试由 runqemu 直接把内核交给 QEMU（磁盘上没有启动分区，wic 也不构建 bootloader：`phone-qemuarm64.yml` 的 `QB_FSINFO` 是 `wic:no-kernel-in-fs`），加 U-Boot 要换掉整条启动路径、多构建一个 GPL 的 bootloader，验的也不是手机上的 ABL；划不来。
+- **bootloader 锁上，认 Kario 的钥匙**，三种做法，越靠前越好：
+  1. 自己的产品板：方案公司编 bootloader 时把 Kario 的 AVB 公钥编进去（高通的 ABL 自己由芯片的安全启动从熔丝里的 OEM 公钥哈希一路验下来），锁上以后是绿色状态。整条链、fastboot 和解锁的规矩在 §8.2。
+  2. bootloader 认用户的 AVB 钥匙（`fastboot flash avb_custom_key`，Pixel 这样；[24](24-sku-framework.md) §7 的诺基亚 2780 Flip 也能刷）：刷上 Kario 的公钥再 `fastboot flashing lock`，开机显示黄色状态和钥匙的指纹。6T 见上。
+  3. 厂商的签名服务：每个发布版的 vbmeta 交给厂商用他们的钥匙签。
+  锁着的手机在设备认证里该报验证过的启动状态：现在 keystored 的启动状态是模拟的（`verified-boot:simulated`，设了解锁标记时是 `unlocked`，[25](25-system-update.md) §0 的回报签名用它）；量产时要从 bootloader 给的 `androidboot.verifiedbootstate`、`androidboot.vbmeta.digest` 取（最好经 TEE），**未实现**。分区表里 `vbmeta` 的角色要能是「写」（现在一律不碰，§2），`tools/sku.py` 和刷机脚本跟着改，**未实现**。
+
+### 7.2 动态分区：只为兼容
+
+- `super` 让安卓的 `system`、`vendor`、`product`、`odm` 共用一块空间，更新时可以改各自的大小：liblp 的元数据记着每个逻辑分区由哪些区段组成，第一阶段 init 用 dm-linear 把它们拼出来；Virtual A/B 的快照也放在它的空闲处。
+- Kario 自己的产品板用不着：每个槽只有一个根文件系统（Kario 自带固件，不要 `vendor`，§1），没有几个分区要互相让大小；分区表自己定，`rootfs_a/b`（或 `system_a/b`）是实在的 GPT 分区，启动路径上也不用解析 liblp（§5 的最后一行）。
+- 可 Android 10 起出厂的手机都用动态分区，没有物理的 `system_a/b`：`sku/boards` 里骁龙 662 的 `sm6115-fxtec-pro1x` 和骁龙 460 的 `sm4250-oneplus-billie2`（`kario-t9-sd662-2g`、`kario-t9-sd460-2g`、`kario-qwerty-sd662-4g` 用它们）就是。在这些手机上 Kario 的两个槽只能放进 `super`。
+- 做法（2026-11-29 定的，做了）：照 liblp 写元数据，initramfs 也照元数据建 dm-linear，和安卓的第一阶段 init 一样。原来也想过 initramfs 按构建时算出的偏移取、不解析元数据：省一个解析器，可偏移和设备上的元数据就成了两份要对上的东西。照元数据取，设备上是什么就建什么，元数据坏了、对不上就不建（这个槽不启动），里面的数据对不对照旧由 dm-verity 管。解析只是读几个定长的表、核两个 SHA-256，`slot-super` 二百来行 shell。厂商的 fastbootd、recovery 和 `lpdump` 照样读得懂这样的 `super`。
+- 构建：`yocto/meta-phone/files/phone-lpmake.py`（照 liblp 的 `metadata_format.h` 自己写的，没用 AOSP 的代码）做整个 `super` 映像 `phone-image-<机器>.rootfs.super`（和它的 sparse 版）：元数据版本 10.0（Android 10 读得懂的），两个元数据槽，每份 64 KiB，主的、备份各一份，1 MiB 对齐，4 KiB 的逻辑块；逻辑分区就是根的两个槽，各一个区段、只读，分在 `kario_a`、`kario_b` 两组里；两个槽里都是这次构建的根槽映像（和 A/B 磁盘一样）。和 AOSP 的 `lpmake` 做的逐字节相同，`lpdump` 读得懂（Alpine 3.22 的 android-tools 35.0.2，2026-11-29 比过）。`phone-super.bbclass` 按 kas 覆盖里的 `PHONE_SUPER`、`PHONE_SUPER_SIZE`、`PHONE_SUPER_SLOT_SIZE`、`PHONE_ROOT_SLOTS` 做它，这些由 `tools/sku.py gen` 从板子文件写（§2）。
+- 启动：板子的 `partitions.conf` 有 `super=` 时，`slot-init` 先跑 `slot-super`：在 sysfs 里按分区名等 `super`（最多 30 秒），读几何信息（主的不对用备份）和元数据（四份里第一份校验和、版本、表的边界和条目大小都对的），给根的两个槽各建一个 dm-linear 设备（`dmsetup create`，名字就是逻辑分区的名字；区段只能在 `super` 自己上、不能超出分区，`DISABLED` 的不建）。`part` 在 GPT 里找不到一个名字时按 device-mapper 设备的名字找，所以之后选槽、验描述的签名、开 dm-verity 和 GPT 上的根槽一模一样。`dmsetup` 在 meta-oe 的 lvm2 打的 `libdevmapper` 包里，veritysetup 本来就要它。两个设备都可写：RAUC 写不在运行的那个，正在运行的由 dm-verity 只读打开。
+- 更新：RAUC 的根槽是 `/dev/mapper/<名字>`（`rauc-conf.bbappend`），写进构建时定的区段。**这一版不改大小**：元数据从来不改，根槽映像比 `PHONE_SUPER_SLOT_SIZE` 大了，就要重刷整个 `super`。
+- 刷机：`fajita-flash.sh` 遇到有 `super` 的分区表一律拒绝（§4）；以后是 `fastboot flash super <super.sparse>`，写之前照样量 `super` 的大小。回 Android 要刷回原厂的 `super`。
+- 还没有的：骁龙 662、460 那两块板子的板子文件还没有 `[partitions]`；分在几个块设备上的 `super`（老手机改造的 retrofit）不支持；Virtual A/B 的快照（§7.3）。整个**未上真机**。
+
+### 7.3 Virtual A/B：以后给存储小的手机做
+
+[25](25-system-update.md) §7.1 掂量过：每个分区只留一份，省一个根槽（现在 1 GB，[25](25-system-update.md) §1），代价是快照和合并。那里原来定的是「不做」，现在改成「现在不做，存储小的手机上以后做」：
+
+- 省下的值不值，看存储多大：1 GB 在 64 GB 的手机上不到 2%；在 8 GB 的手机上是八分之一，两个槽加起来四分之一，挤的是用户的照片和应用。低端的九宫格 SKU（`kario-t9-sd460-2g`、`kario-t9-sd662-2g`）正是会配小存储的那一档，可它们的存储还没定：SKU 文件只记了内存（`memory = "2g"`），没有存储这一项。九宫格 SKU 的存储定下来时按它决定做不做；SKU 文件也该记下存储（**未实现**）。
+- 更新的时候也要空间，但只是暂时的：快照（COW）里放的是变了的块，一轮开发约 118 MB 没压缩（[25](25-system-update.md) §3：新槽 457.1 MB 里 30270 块是手机上没有的），合并完就还回去，不是一直占着的 1 GB。
+- 代价（[25](25-system-update.md) §7.1）：合并完以前不能再装更新，合并完旧系统就没了（标为好以前照样能退回）；断电后要接着合并；initramfs 要先把快照拼起来（dm-snapshot，安卓在第一阶段 init 里做）再开 dm-verity，选槽和回滚的逻辑跟着改；RAUC 没有现成的 Virtual A/B，写槽要换成写快照设备。快照放哪也要定：动态分区的手机放 `super` 的空闲处（安卓的做法），别的放 userdata 上的文件；可现在 initramfs 在根槽验过以后才碰 userdata（§3.3），快照在 userdata 上就要先挂 userdata，这个次序要改。
+- **未实现**。
+
+### 7.4 dlkm 分区：不要
+
+- 安卓把内核模块分进几个分区，是因为构建和签名的是不同的人：`system_dlkm` 里是 GKI 的模块，和 GKI 内核一起由 Google 构建、签名；`vendor_dlkm`（和 `odm_dlkm`）里是芯片厂、手机厂按内核的 KMI 自己构建的模块，靠 AVB 验过的分区（dm-verity）担保；两边各自更新。
+- Kario 的内核和全部模块在同一次构建里出来，安装时用同一把钥匙签名（开发时每个构建目录一把，产品每条发布线一把、在 HSM 里，[24](24-sku-framework.md) §8.3、§8.7.6），模块在根槽的 `/lib/modules` 里，根槽和启动槽总是一起写（§3.3）：内核只加载同一次构建签了名的模块，一起发出去。分开放只是多一样要保持一致的东西。
+- 什么时候再看：厂商非要用 GKI 内核、模块只给二进制（[24](24-sku-framework.md) §8.3 的最后退路），而且这些模块要按厂商自己的节奏另外更新。就算那样，厂商交来的没签名的模块也是构建时由 Kario 签（[24](24-sku-framework.md) §8.3：密钥不交给厂商），照样能放进根槽；只有模块不能跟着 Kario 的发布走时，才另给一个分区。
+
+## 8. 自己的产品板：从开机到产线
+
+> 状态：设计（2026-11-29，负责人要一处说清楚 Kario 自己的手机从按下电源键到出产线是什么样）。原来散在几处：§7（量产的 AVB）、[40](40-testing.md) §10（产线的硬件测试）、[22](22-developer-api.md) §11（工站和设备证书）、[31](31-lock-and-biometrics.md) §11、§13（恢复出厂设置、工厂模式），内部文档 61（引导程序那一行）、67 §8（熔丝里的 OEM 密钥、Sectools 签名）、51（IMEI）、59 §2（工站）。这一节把它们接成一条，补上原来没有的救援模式（§8.4）。还没有自己的板子：除了标 ✓ 的（开发机或 QEMU 上的），全是**设计**、**未实现**，全部**未上真机**。方案商的资料还没有：高通的做法照公开的 ABL 源码（§10）和 AOSP 的文档写，没在板子上核对过。
+
+### 8.1 一览
+
+一条链：熔丝 → ROM → 厂商的前几级 → 我们的 bootloader → `vbmeta` → `boot`（内核、initramfs）→ 根槽的签名描述 → dm-verity。每一步用自己（已经验过的）映像里的钥匙验下一步；前三步是芯片厂和方案商的东西，后面是 Kario 的。
+
+| 阶段 | 是谁的 | 用谁的钥匙验 | Kario 做什么 | 现状 |
+|------|------|------|------|------|
+| SoC 的 ROM（高通叫 PBL，联发科、展锐叫 BootROM） | 芯片厂的，做在芯片里，改不了 | — | 什么也不做；产线把我们的 OEM 公钥哈希烧进熔丝、打开安全启动（§8.6） | 不是我们的 |
+| 厂商的前几级（高通：XBL、TZ、hyp、AOP、devcfg……；联发科：preloader；展锐：SPL） | 芯片厂的二进制 | ROM 用熔丝里的 OEM 公钥哈希验；我们用 OEM 密钥签，高通的是 Sectools（67 §8.1） | 只签、只装，不改 | **未实现**；在哪台机器上签**未定**（67 §8.2） |
+| 我们的 bootloader（高通 ABL；展锐 U-Boot；联发科 LK） | 厂商的源码，我们或方案公司改、编 | 前一级用同一把 OEM 密钥验 | AVB 认 Kario 的钥匙、管 A/B 槽、fastboot 和解锁的规矩、工厂和救援的开机（§8.2） | **未实现** |
+| `vbmeta`、`boot`（内核、设备树、initramfs） | Kario | bootloader 用编在它里面的 Kario 产品 AVB 公钥验 vbmeta，再按 vbmeta 里的哈希验 boot（§7.1） | 和今天的 A/B 启动镜像一样，多一个 vbmeta | 启动镜像 ✓（QEMU；6T 上构建过，**未上真机**）；vbmeta **未实现** |
+| 根槽（`rootfs_a/b`） | Kario | initramfs 用启动镜像里的 CA 证书验描述，dm-verity 逐块验（§3.3） | 照旧 | ✓（QEMU） |
+| 系统起来、自证健康 | Kario | — | 健康检查标好槽，起不来的槽由 bootloader 数完次数退回（§3.5） | ✓（QEMU）；ABL 那边**未上真机** |
+
+### 8.2 引导链
+
+**ROM 和厂商的前几级**
+
+- 高通的 PBL 从存储读 XBL，用熔丝（QFPROM）里的 OEM 公钥哈希验它的证书链；安全启动的熔丝没烧时，什么签名的都启动（开发板就是这样）。XBL 再验、再加载 TZ（安全世界）、hyp、AOP 和 ABL。这些都是高通的二进制，我们不改，只用我们的 OEM 密钥经 Sectools 签（67 §8.1：熔丝烧过的机器只认这把钥匙签的）；协处理器的固件（基带、ADSP……）也用这把钥匙签，remoteproc 加载时由 TZ 验。
+- OEM 密钥按 65（内部文档）管：在 HSM 里；Sectools 在我们控制的机器上签还是方案商签，**未定**（67 §8.2）。熔丝一烧就改不了，钥匙丢了或泄露，卖出去的手机就再也换不了引导链：所以先在没烧熔丝的板子上用同一把钥匙签的整条链开机过，才烧；熔丝里能不能放几把根、以后作废其中一把，**未核实**。
+- 用模组时（[24](24-sku-framework.md) §9 的 Quectel SG560D，67 的 QCM6490 模组）SoC 在模组上：模组出厂烧没烧熔丝、烧的谁的钥匙，要和模组厂谈：买没烧的、由我们的产线烧，或者让模组厂按我们的公钥哈希烧。不然信任根是模组厂的，ABL 也只能由他们签（**未定**，要问，62（内部文档））。
+
+**我们的 bootloader**
+
+Kario 不另写 bootloader（[27](27-usb-typec.md) §4.1），用厂商给的那一份、改它：高通是 ABL（edk2 里的 `QcomModulePkg`，开机时跑的 UEFI 应用 LinuxLoader；§10 的来源是它公开的一份），展锐和很多别家是 U-Boot，联发科是 LK。改的几样：
+
+| 项 | 做法 | 现状 |
+|------|------|------|
+| AVB 认 Kario 的钥匙 | 把 Kario 的产品 AVB 公钥编进去（公开的 ABL 源码里是 `QcomModulePkg/Library/avb/OEMPublicKey.h` 的 `OEMPublicKey`），锁着时只启动这把钥匙签的 vbmeta 和它管的 boot，绿色状态（§7.1）。用户自己的钥匙（`fastboot flash avb_custom_key`，ABL 记在 `devinfo` 里，黄色状态）也留：自己编系统的机主解锁、刷上自己的公钥、再上锁，dm-verity 和防盗锁照样起作用；设备认证报的不是绿色，支付类服务照样能拒 | **未实现** |
+| A/B 槽 | ABL 本来就有：槽的状态在 `boot_a/b` 的 GPT 属性里，次数用完换槽（§3.3）；板子文件写 `slots = "abl"`，RAUC 用 `rauc-abl`（§3.5），和 6T 一样。U-Boot 的板子用 AOSP 的 `bootloader_control`（在 `misc` 里），`tools/sku.py` 还不认（§5）。产品不用 `slots = "state"`（initramfs 管槽，QEMU 的磁盘）：根槽总是带着它的启动槽一起换（§3.3），换启动镜像只有 bootloader 做得了，AVB 验的也是它选的那个槽的 vbmeta 和 boot | `rauc-abl` ✓（宿主机测试，GPT 磁盘镜像），**未上真机**；U-Boot 的**未实现** |
+| fastboot | 留着：解锁、返修要它。锁着时只认读状态（`getvar` 的一部分）、重启、允许时的 `flashing unlock`；`flash`、`erase`、`boot`、`set_active` 和厂商的 `oem` 命令一律拒绝（AOSP 对锁着的设备的要求；ABL 默认放过哪些、有哪些 `oem` 命令，要在源码里逐个看，**未核实**）。解锁以后照 6T 的做法刷（§4）。进 fastboot：开机时按住的键由板子定（键盘手机可以用键盘上的键），系统里 `kario device reboot bootloader`（[27](27-usb-typec.md) §4.1） | **未实现** |
+| 解锁的规矩 | 照安卓的「OEM 解锁」：先在系统里允许，再 `fastboot flashing unlock`、在手机上按键确认。允许的开关放在「设置 › 开发者模式」里，要锁屏 PIN 码，防盗锁锁着时不给（[31](31-lock-and-biometrics.md) §11.4）；系统把它写进 bootloader 读的地方（公开的 ABL 源码读 `frp` 分区最后一块的最后一个字节的最低位，`ReadAllowUnlockValue`；自己的 ABL 也可以另定），关掉时清掉。解锁、上锁时 bootloader 清掉数据分区（AOSP 的要求：解锁的人读不到机主的数据）。解锁以后开机显示橙色状态；设备认证报 `unlocked`：今天的「设置 › 解锁设备」（[11](11-platform-architecture.md) §7）只换渲染器、清应用密钥，以后它和 bootloader 的解锁报同一个启动状态，取自 bootloader 交给 TEE 的（下一行） | **未实现** |
+| 启动状态交给 TEE | ABL 把启动状态和信任根（vbmeta 的摘要、验它的钥匙）交给 TEE（公开源码里是交给 keymaster，**未核实**），设备认证从 TEE 取，不信系统里读到的命令行（§7.1） | **未实现**：keystored 的启动状态今天是模拟的 |
+| 工厂、救援的开机 | 内核命令行的 `kario.factory=1`（工厂模式，[31](31-lock-and-biometrics.md) §13.4）和 `kario.rescue=1`（救援模式，§8.4）由 bootloader 加；锁着的手机上命令行在签名里，所以只有我们的 bootloader 加得上。工厂模式：`devinfo` 里没有出厂标记（刚写完的板子）就加；产线最后用一条 fastboot 命令写上出厂标记（锁着也认这一条，只能写、不能清）；就算漏了，领过证书的手机也进不了工厂模式（[31](31-lock-and-biometrics.md) §13.4 性质 1）。这样产线不用另做一个带 `kario.factory=1` 的启动镜像、最后再刷一遍。救援模式：开机时按住的键，或者系统要的重启原因（§8.4） | **未实现** |
+
+**内核和根**：和今天的 A/B 启动镜像一样（§3.3）：AVB 验过 boot（内核、设备树、initramfs、CA 证书、根槽的签名描述），initramfs 验描述、开 dm-verity，根槽只读。自己的板子还省掉 6T 上的两件麻烦：没有 `dtbo` 要擦（分区表里不放它；ABL 没有 `dtbo` 肯不肯启动，§7.1，**未核实**），也不用防 ABL 追加的 `root=`（自己的 ABL 不加，§3.3）。运行中读到坏块是报 I/O 错误还是重启换槽（`restart_on_corruption`），到板子上定（[25](25-system-update.md) §4）。
+
+### 8.3 恢复：A/B 手机上没有 recovery 分区
+
+安卓的 A/B 手机多把 recovery 放进 `boot` 的 ramdisk（6T 就是，§1），不再有 `recovery` 分区；它做的是装更新包（ADB sideload、存储卡）、清除数据、看日志、进 bootloader。Kario 自己的板子也不要 `recovery` 分区：多一个要签、要跟着更新的映像，而它做的事大多已经有别的路：
+
+| recovery 做的 | Kario 的路 | 现状 |
+|------|------|------|
+| 新系统起不来时回去 | A/B 加健康检查：起不来的槽数完次数退回（§3.5，[25](25-system-update.md) §3.1） | ✓（QEMU）；ABL **未上真机** |
+| 清除数据 | 设置里恢复出厂设置、锁屏上忘了 PIN 码：Shell 在持久区写下请求，下次开机 phone-initramfs 在挂数据分区以前重做它，设备的身份留下（[31](31-lock-and-biometrics.md) §11.1） | 宿主机上对脚本的测试 ✓，QEMU 的「恢复出厂设置（设备）」✓；initramfs 重做数据分区的多次开机测试**未实现** |
+| 装更新包 | 在线更新（[25](25-system-update.md)）；电脑上 `kario device update`（要开发者模式和信任过的电脑，[27](27-usb-typec.md) §4.1） | ✓（QEMU）；`kario device update` 开发机 ✓ |
+| 看日志 | `kario device bugreport`（同上） | 开发机 ✓ |
+| 进 bootloader | `kario device reboot bootloader`；开机时按键 | **未上真机** |
+| 两个槽都起不来 | bootloader 停在 fastboot（ABL 找不到能启动的槽时这样做，照公开源码，**未核实**），售后用刷机工具重写（§8.5） | **未实现** |
+
+缺的是中间一档：手机还开得到 initramfs 和根槽，可 Shell 起不来或者一开就崩（比如数据分区里的什么东西让它崩），机主又没打开开发者模式：这时上面几条路都要先进 Shell，既没法从存储卡或电脑装一个修好的版本、没法清除，也没法把日志拿给售后。救援模式补这一档（§8.4）。
+
+### 8.4 救援模式（设计，**未实现**）
+
+**是什么**：Shell 的一个模式，照工厂模式的做法（[40](40-testing.md) §10.3）：从验过的根槽开机，Shell 的状态在 `/run`（内存里）、不用数据分区，不启动应用，只显示救援的画面，状态栏中间一直写着「■ 救援模式」。为什么放在根槽里，不放进 initramfs，也不另给一个分区：
+
+1. 根槽里有渲染器、字体、各种语言的文字、键码表、RAUC 和 mkfs；initramfs 只有 busybox 和几样工具（解开约 18 MB，[39](39-oneplus-6t.md) §4），在里面读按键、画界面（[31](31-lock-and-biometrics.md) §11.2 原来的想法）就是第二套界面。
+2. 每个槽有自己的一份：一个槽的 Shell 坏了，另一个槽的还能用；放进 initramfs 也是每个槽一份（它在 `boot` 里），没多得什么；单独的分区（§8.3）要另签、另更新。
+3. 根槽经 dm-verity 验过，救援模式和系统是同一条信任链，不用另外担保。
+
+兜不住的：两个槽都过不了验证（进不到任何根槽），或者两个槽的 Shell 有同一个一开就崩的毛病（不是数据引起的）：只剩 bootloader 和售后的刷机（§8.3 表的最后一行）。
+
+**怎么进**：三条路最后都是 Shell 开机时看到命令行的 `kario.rescue=1` 或持久区里的救援标记。命令行只有 bootloader 写得了，和工厂模式一样（[31](31-lock-and-biometrics.md) §13.4 性质 2）。
+
+1. 开机时按住一个键（板子定；键盘手机用键盘上的一个键加电源键）：我们的 bootloader 读到，加 `kario.rescue=1`。人要在手机旁边。
+2. 系统要：`kario device reboot recovery`，以后设置里的「重启到救援模式」，都是 `systemctl reboot --reboot-argument=recovery`（[27](27-usb-typec.md) §4.1）：内核把重启原因写进 PMIC，bootloader 读到就加 `kario.rescue=1`。6T 的 ABL 读到它是按 recovery 的方式启动当前槽的 boot，Kario 照常开机（[27](27-usb-typec.md) §4.1）；自己的 ABL 改成加 `kario.rescue=1`。
+3. 自动，照安卓的 Rescue Party（`system_server` 连着崩就进 recovery、提议清除数据）：已经标为好的槽连着三次开机都没过健康检查（Shell 没写出 `/run/phone/healthy`，[25](25-system-update.md) §2），initramfs 在持久区留一个救援标记，这次开机就进救援模式。次数记在持久区（和槽的状态一起，`/var/lib/slots/`）：initramfs 每次开机加一，健康检查（`phone-ota-good`）过了就清零；新装还没标好的槽照旧由 bootloader 数次数退回（§3.5），不算在这里。
+
+**里面有什么**：画面和工厂模式一样用键：↑↓ 移动、OK 选、返回键回去。
+
+| 项 | 做什么 | 写什么 |
+|------|------|------|
+| 从存储卡或 U 盘装更新 | 列出卡上根目录的 `.raucb`，选一个交给 RAUC 装进另一个槽：和在线更新同一个 RAUC、同一个钥匙环，验签名、机型，不降级（`min-bundle-version`，[25](25-system-update.md) §0）；装好重启进去，新槽照样要自证健康 | 另一个槽（根、boot，以后加 vbmeta） |
+| 从电脑装更新 | 手机上选了这一项才开 USB 网卡（和工厂模式一样的链路，手机是 `10.71.0.1`，防火墙只放 DHCP 和一个端口）；电脑上 `kario device rescue-update <包>` 在链路上开一个支持 Range 的 HTTP 服务，手机的 RAUC 照常流式安装。不要开发者模式、不要信任这台电脑：包要我们的签名，手机也不给电脑任何东西 | 同上 |
+| 存日志 | 存到存储卡或 U 盘上的一个新目录（`kario-rescue-<时间>/`），或者经同一条 USB 链路交给电脑（`kario device rescue-logs`）：这一次开机的内核日志，pstore 里上一次开机的内核日志（热重启时内核留在内存里的，[39](39-oneplus-6t.md) §7），持久区里槽的状态和 RAUC 的状态，两个槽的版本；再加数据分区里问题报告会带的那几样（崩溃记录，不带应用的日志尾巴；以前几次开机的 journal，只有日志存在数据分区上的板子有，6T 是这样，产品要不要**未定**） | 卡上的新目录 |
+| 清除数据 | 和锁屏上忘了 PIN 码一样：系统自己的确认，写下清除的请求、防盗锁的记录标为锁（不受信任的清除，[31](31-lock-and-biometrics.md) §11.2），重启，initramfs 清除 | 持久区里的请求和防盗锁的记录 |
+| 重启、关机、进 bootloader | — | 重启原因 |
+
+**沙箱、能写什么**：
+
+- 起的服务只有渲染器、Shell、RAUC、udev，和选了经 USB 的那两项时的 USB 网卡；电话、短信、推送、Wi-Fi、蓝牙、声音、应用一样也不起（`ConditionKernelCommandLine=!kario.rescue=1`，像工厂模式里的 `phone-smsd`）。没有网络，也打不了电话，紧急电话也不行（安卓的 recovery 也不行），画面上写明。
+- 存储卡、U 盘：只认 vfat 和 exFAT，由一个只做挂载的小助手挂（`nosuid,nodev,noexec`）；装更新时只读挂，存日志时读写挂、只建一个新目录，不改、不删卡上原有的。卡上的东西都不可信：包由 RAUC 验签名；文件系统由内核解析，插一张恶意的卡碰到的是内核的 vfat、exFAT 驱动（正常系统里放行一个 U 盘也一样，[27](27-usb-typec.md) §2.1）。
+- 数据分区：Shell 不用它；只有「存日志」读，先把块设备设成只读（`blockdev --setro`）再 `ro,noload` 挂（ext4 只读挂也会重放日志、写盘），只拷问题报告会带的那几个文件；挂不上就不读，写进存下的日志里。
+- 能写的只有四样：另一个槽（经 RAUC）、持久区里的清除请求和防盗锁的记录、卡上的新目录、重启原因。不写正在运行的槽、数据分区（清除也是下次开机由 initramfs 做）、引导链、固件、EFS、`persist`（禁写名单，§2）。这几样 Shell 今天就能做（`rauc install`、写清除请求），救援模式没有多给它一样权限。
+
+**谁都进得去，所以**：
+
+- 装更新不要 PIN 码：包签了名、不降级、不碰用户的数据。清除不受信任，防盗锁照锁。捡到手机的人进救援模式，得到的不比在锁屏上清除多。
+- 存日志只存问题报告承诺不含私人数据的那些（[27](27-usb-typec.md) §4：短信、通讯录、照片、文件、密钥、密码、令牌、应用的数据和日志都不在里面），连问题报告里的应用列表也不存。两边用同一张清单，一个测试钉住它：以后问题报告要是放宽（它要开发者模式和信任过的电脑，也就是要锁屏 PIN 码），救援模式不能跟着放宽。
+
+**还要的**：
+
+- 界面语言：数据分区不读，所以 Shell 改语言时另写一份到持久区（`/var/lib/slots/locale`），没有就用镜像的默认。
+- 存储卡、U 盘本身今天就没有：还没有板子带卡槽，U 盘放行以后的挂载也没做（[27](27-usb-typec.md) §2.1）。所以先做经 USB 链路的两样（从电脑装、把日志交给电脑），卡和 U 盘等板子有了再做。
+- 6T：ABL 不是我们的，按键和重启原因都进不了；解锁的 6T 上可以 `fastboot boot` 一个命令行带 `kario.rescue=1` 的启动镜像试。
+- 要做的：Shell 的救援模式（画面、三种语言的文字）、各服务的条件、initramfs 的计数和标记、`kario device rescue-update` 和 `rescue-logs`、挂卡的助手、日志的清单、自测用例（QEMU 可以带 `kario.rescue=1` 开机）、bootloader 那边的按键和重启原因。都**未实现**。
+
+### 8.5 分区表：板子文件，和产线怎么写进去
+
+**我们定的表**（高通 UFS 板子的例子；Kario 那几行的大小是设计，**未定**）：
+
+| 分区 | 角色 | 大小 | 谁写 | 说明 |
+|------|------|------|------|------|
+| `xbl_a/b`、`xbl_config_a/b`、`tz_a/b`、`hyp_a/b`、`aop_a/b`、`devcfg_a/b`、`abl_a/b`…… | `firmware` | 厂商定 | 产线（EDL） | 引导链，我们的 ABL 也在这里。出厂以后要不要更新、怎么更新（RAUC 再加一组子槽，和启动槽一起换），**未定** |
+| `modem_a/b`、`dsp_a/b`、`bluetooth_a/b` | `firmware` | 厂商定 | 产线 | 协处理器的固件；Kario 运行时从根槽里的固件包取（§1），随系统更新；这几个分区留着，省得改方案商的工具 |
+| `modemst1`、`modemst2`、`fsg`、`fsc` | `efs` | 厂商定 | 基带自己（经 rmtfs）；产线的写号、校准经基带写（§8.6） | IMEI、射频校准 |
+| `persist` | `efs` | 厂商定 | 产线：方案商的工具，和我们的出厂测试写校准（§8.6） | 系统里只读 |
+| `devinfo`、`misc`、`frp`、`ddr`、`cdt`…… | `misc`、`android` | 厂商定 | bootloader、产线 | 解锁状态、出厂标记、允许解锁、内存训练、板子的数据 |
+| `boot_a/b` | `boot` | 各 64 MiB | Kario：产线、RAUC | 6T 的 A/B 启动镜像今天整个 22 MiB（内核、设备树、initramfs，[39](39-oneplus-6t.md) §4） |
+| `vbmeta_a/b` | `vbmeta` | 各 64 KiB | Kario：产线、RAUC 的子槽 | §7.1 |
+| `rootfs_a/b` | `root` | 各 2 GiB | Kario：产线、RAUC | 名字照 QEMU 的磁盘（[25](25-system-update.md) §1） |
+| `state` | `state` | 16 MiB | Kario：产线擦，第一次开机 initramfs 做 ext4 | 持久区（§3.4） |
+| `userdata` | `data` | 余下的 | 同上 | 数据；名字沿用厂商的，方案商的工具认得 |
+
+不放的：`dtbo`、`recovery`、`super`、`system`、`vendor`、`metadata`、`vendor_boot`、`init_boot`、各种 dlkm（§1、§7）。
+
+大小要一次留够：分区表出厂以后改不了，要改只能用刷机工具重写整个存储（数据全丢，卖出去的手机上做不到）。所以根槽按以后的版本留：今天的根约 0.7 GiB（§3.2），QEMU 给 1 GiB，产品给 2 GiB；存储 8 GB 的低端九宫格 SKU 上这太贵，到时按它定，或者做 Virtual A/B（§7.3）。
+
+**板子文件和厂商的分区表**：板子文件的 `[partitions]`（§2）照旧只列 Kario 关心的（上表 Kario 的几行和 `efs` 的几行），`layout = "ab"`、`slots = "abl"`；用 AVB 的板子每个 Kario 的分区都写 `size`（`avbtool add_hash_footer` 要它，§7.1）。整张 GPT 是方案商的分区表（高通是 `partition.xml`，他们的 `ptool.py` 由它生成每个 LUN 的 GPT 映像和刷机用的 `rawprogram*.xml`、`patch*.xml`）加上 Kario 的这几行。两边要一致：`tools/sku.py check` 再收一个方案商的 `partition.xml`，核对 Kario 的分区都在、大小一样，禁写名单里的分区 Kario 一个也没加、没改（**未实现**）。高通 UFS 的分区分在几个 LUN 上（6T 的 `xbl` 在两个 LUN 上各一份，§1），Kario 的放在 `userdata` 所在的 LUN（**未核实**）。
+
+**产线怎么写进去**：
+
+- 刚贴好的板子存储是空的，高通的 ROM 找不到能启动的 XBL 就进 EDL（9008 下载模式）。产线的刷机工具（高通的 QFIL、`fh_loader`，或方案商自己的）先送一个 firehose 引导程序（`prog_firehose_*.elf`）进去，由它照 `rawprogram*.xml` 写每个 LUN 的 GPT 和分区；空的 UFS 先要划分一次 LUN（provision）。一次写好：厂商的引导链和固件、我们的 ABL、Kario 的 `boot`、`vbmeta`、两个根槽（出厂时两个槽一样，[25](25-system-update.md) §1）；`state`、`userdata` 擦掉，第一次开机 initramfs 做 ext4。
+- 熔丝烧过以后 firehose 引导程序也要我们的 OEM 密钥签（ROM 只认这把），拿到它的人能经 EDL 重写任何分区（EFS 也能），挡得住旧镜像的只有 AVB 的回滚号（§7.1）。所以它和签名的钥匙一样管：只在产线和售后，不外发。
+- fastboot 刷：小批量和返修也可以在 bootloader 里 `fastboot flash`；锁着的 bootloader 不让（§8.2），产线上是先解锁再刷（解锁清数据分区）还是留一条产线专用的路，**未定**。刷机脚本照 6T 的做法：从板子文件取名字、写之前量大小、绝不写禁写名单里的（§4），只是不擦 `dtbo`。
+- Kario 交给产线一个**工厂包**：签好的各个映像（启动镜像、vbmeta、根槽）、`partition.xml` 和 `rawprogram` 里 Kario 的那几行、每个文件的 SHA-256；构建时出，**未实现**。厂商那一半由方案商交，经制品库（67 §5）。
+
+联发科（SP Flash Tool、scatter 文件）、展锐（ResearchDownload、`.pac` 包）是同样的流程、各自的工具，到那块板子上再写。
+
+### 8.6 产线写什么、用谁的工具
+
+| 写什么 | 存在哪 | 谁定、谁给 | 谁写、用什么 | Kario 的事 | 现状 |
+|------|------|------|------|------|------|
+| 熔丝：OEM 公钥哈希、打开安全启动、关掉调试口 | SoC 的熔丝（QFPROM） | 我们的 OEM 密钥（HSM，65） | 产线照高通的流程（Sectools 做熔丝的映像，开机时由 TZ 烧，**未核实**） | 同一把钥匙签的整条链在没烧的板子上开机过，才烧（§8.2） | **未实现**（61 的引导程序那一行） |
+| 分区表和映像 | UFS / eMMC | 方案商的 `partition.xml` 加 Kario 的几行（§8.5） | EDL 刷机工具；返修可以用 fastboot | 工厂包 | **未实现** |
+| IMEI | 基带的 NV（EFS：`modemst1/2`；`fsg` 是出厂的备份） | 正规渠道申请的号（51：不写来路不明的号）：品牌的所有者（我们，不是代工厂）向 GSMA 指定的发号机构申请每个型号的 TAC（IMEI 的前 8 位；国内是电信终端产业协会 TAF），后面的序号我们按台分配 | 芯片厂或方案商的写号工具经 Diag 和基带说话（高通是 QPST 一类），写进 NV，再备份到 `fsg` | 工厂模式里给出 Diag 的通道（下面）；Kario 的代码从不写 IMEI，只读出来（`*#06#`，出厂测试的 `modem` 检查，报告里不写，[40](40-testing.md) §10.1） | **未实现** |
+| 射频校准（蜂窝、GNSS；Wi-Fi、蓝牙的看芯片） | 基带的 NV（EFS）；Wi-Fi、蓝牙的存哪看芯片（**未核实**） | 方案商 | 方案商的校准工位：综测仪加高通的校准工具（QDART 一类），经 Diag | 同上 | **未实现** |
+| 传感器校准（加速度计、陀螺仪的零偏，距离传感器的串扰，光线传感器的增益） | `persist`（ext4，照安卓的放法，方案商的工具和固件也认这里） | 我们 | 我们的出厂测试：`phone-factory-test` 加几项校准，只在工厂模式里写 `persist`，正常系统只读挂 | 别人的手机上 `persist` Kario 一律不写（§0、§3.6）；自己的板子上产线就是我们，写它的只有工厂模式里的这个程序，刷机脚本照旧不写 | 出厂测试 ✓（开发机、QEMU，[40](40-testing.md) §10）；校准**未实现** |
+| 屏的校准（伽马、白点） | 屏的驱动芯片里（OTP） | 屏厂 | 屏厂出厂时写 | 不校准，只查：纯色和坏点网格（[40](40-testing.md) §10.1 的 `display.patterns`） | 检查 ✓（开发机、QEMU） |
+| 序列号、Wi-Fi 和蓝牙的 MAC 地址 | 看芯片（高通的手机常在 `persist` 或基带的 NV 里，**未核实**） | 方案商、我们 | 方案商的工具 | 现在不读；设备号是钥匙库的，和它们无关 | **未实现** |
+| 设备证书 | 钥匙库（今天在数据分区的 `phone/factory/`，恢复出厂设置留着它；量产在 TEE 里，**依赖硬件**） | 认证方的 CA（HSM） | `kario-station` 经 USB 连工厂模式的手机，跑 `phone-factory-test`，合格的领证书（[22](22-developer-api.md) §11，59 §2） | 手机这一侧都有；领之前工站要查启动状态是绿色（锁着、我们的钥匙），今天的启动状态是模拟的（§8.2） | 领证书 ✓（开发机、网络命名空间、QEMU），**未上真机**，没接过真的 USB 硬件；查启动状态**未实现** |
+| 出厂标记 | `devinfo` | — | 产线最后一条 fastboot 命令（§8.2） | 有了它 bootloader 不再加 `kario.factory=1` | **未实现** |
+
+**Diag 通道**：写号和射频校准的工具都经高通的 Diag 和基带说话；安卓上内核的 `diag` 驱动把它接到 USB。Kario 的主线内核没有这个驱动，镜像里的 Diag 也默认关（67 §8.2）。做法：工厂模式里 USB 多开一个 FunctionFS 的功能，由 linux-msm 的 `diag-router`（BSD-3-Clause）在它和基带之间转发；只在工厂模式的门开着时起，单独一个用户、在沙箱里，只给它 USB 的这个功能和到基带的通道（方案商的产线工具也是这样单独一个用户，67 §5.6）。它让线那头的电脑能写基带的 NV，所以加它以前先改 [31](31-lock-and-biometrics.md) §13 的威胁模型：拿着没领证书的手机的人（T2）本来就能做这些，领过证书的手机进不了工厂模式（性质 1）。不选的路：在跑方案商安卓的工厂镜像上写号、校准，再刷 Kario：多一次刷机，多花产线的时间、多一次出错的机会。方案商的工具认不认非安卓的手机，要问（62（内部文档）第 27 问）。
+
+**产线的顺序**（设计）：
+
+1. 贴片以后：EDL 写分区表和全部映像（§8.5）。bootloader 从这时起就是锁着的；`devinfo` 里没有出厂标记，它给内核加 `kario.factory=1`。
+2. 第一次开机，查整条链起得来；烧熔丝；再开一次机，查烧过以后照样起得来。
+3. 射频校准、写 IMEI：方案商的工位，经工厂模式的 Diag。
+4. 组装以后：Kario 的出厂测试（按键、屏、声音、振动、传感器……，[40](40-testing.md) §10）和传感器校准（写 `persist`）。
+5. 工站查启动状态是绿色、领设备证书（[22](22-developer-api.md) §11）；手机写着已拿到证书，关机。
+6. 最后一条 fastboot 命令写出厂标记（漏了也不要紧，领过证书的手机进不了工厂模式），装箱。
+
+bootloader 一开始就锁着，不放到最后锁：解锁、上锁都清数据分区（§8.2），今天的设备密钥和证书就在数据分区上，最后才锁会把第 5 步领的证书清掉。
+
+**返修**：基带换了、`persist` 坏了，要重写 IMEI、重新校准，可领过证书的手机进不了工厂模式，也就没有 Diag。原型上用 EDL 重写整个存储时，数据分区里的设备密钥和证书跟着没了，手机回到没领证书的样子，又能进工厂模式，正好能重来一遍；量产的密钥和证书在 TEE 里，不会这样丢，返修要另一条路（**未定**）。
+
+## 9. 还没做的
+
+- A/B 布局的镜像构建过多次（2026-11-24 起，最近 2026-11-29 的 `trial-ab`），都没开过机，整个**未上真机**；上手机前要查的在 [39](39-oneplus-6t.md) §15。
+- 回 OxygenOS（[39](39-oneplus-6t.md) §15.2 的第一步）2026-11-29 没成（报告 011 §3）：`yocto/fajita-flash.sh -y --stock <目录> restore` 写了原厂的 `boot_a/b`、`dtbo_a/b`，擦了 userdata，最后的 `fastboot -w` 报 `mke2fs failed with status 1`、`Cannot generate image for userdata`（platform-tools 里没有 fastboot 用的 `mke2fs`，系统的 `mke2fs` 1.47.0 不支持 `-E android_sparse`）；OxygenOS 一直重启，ABL 的 `slot-retry-count:a` 数到 0，`fastboot boot` 也是 `Load Error`；`fastboot set_active a` 再刷回 Kario 才好。原因的推断和之后 `restore` 的改动（不再用 `fastboot -w`，userdata 写脚本自己做的空 ext4，同一个包的五个镜像写进两个槽，写以前核对）在 [39](39-oneplus-6t.md) §16.18，**未上真机**。这一步在手机上走通以前，A/B 布局不上手机。
+- 6T 的 ABL 怎么处理 GPT 属性（7 次、退回、`set_active` 清不清成功标记、换不换 `xbl` 的 LUN）是照高通公开的源码读的，**未核实**。
+- 动态分区（`super`）：构建、initramfs、RAUC 做了，**未上真机**，`make yocto-super-test` 没跑过；刷机脚本还不写 `super`，更新不改逻辑分区的大小（§7.2）。
+- 展锐放在 `misc` 里的槽元数据、关掉验证的空 vbmeta：**未实现**（§5、§3.3）。
+- 量产的 AVB：bootloader 验 vbmeta（用 Kario 的钥匙锁上）、防重放存储里的回滚号、产品的 AVB 密钥和 HSM 签名、有 vbmeta 分区的板子上 RAUC 的 vbmeta 槽、认证里的启动状态：**未实现**；vbmeta 的构建、更新包里的 vbmeta 和 initramfs 的检查在 QEMU 上**未验证**（§7.1）。
+- Virtual A/B：**未实现**，等低端九宫格 SKU 的存储定下来（§7.3）。
+- 只读取 `persist` 里的校准、`logdump` 一类的崩溃转储、`modem` 分区里的 MBN：**未实现**。
+- 增量包里的启动镜像是整个的，没有按块差分。
+- 自己的产品板（§8）：熔丝和 OEM 签名、我们改的 bootloader（AVB 的钥匙、fastboot 和解锁的规矩、出厂标记、救援的开机）、救援模式、`tools/sku.py` 核对方案商的 `partition.xml`、工厂包、工厂模式的 Diag 通道、传感器校准写 `persist`、领证书前查启动状态：都**未实现**；引导链出厂以后怎么更新、OEM 密钥在哪签、返修的路，**未定**；方案商的细节照公开的资料写，**未核实**。
+
+## 10. 来源
+
+- [39](39-oneplus-6t.md) §9.1：一台 6T 上读到的 9 个分区名和设备号；§1：ABL 怎么处理命令行里的 `root=`（SHIFT6mq 公开的 ABL 源码）。
+- 高通 ABL（SHIFTPHONES/android_bootable_bootloader_edk2）的 `PartitionTableUpdate.c`：A/B 属性的各位、`SetActiveSlot`、`FindBootableSlot`；高通的 boot control HAL（`gpt-utils.h`）。
+- AOSP 的文档：A/B 系统更新、动态分区（`super`）、`boot_control` 的 AOSP 实现（`bootloader_control`）、AVB 的 vbmeta 和 `avbtool`、Virtual A/B、`vendor_dlkm` 和 `system_dlkm`。
+- AOSP 的 `external/avb`：avbtool、libavb 和它的 README（哈希和哈希树描述、链式分区、回滚号、启动状态的颜色）；各文件的许可写在文件头里（2026-11-26 读的）；构建用的 `avbtool.py` 取自提交 `761178607206f4cb2af79ed9eec52d8cbd814adb`（2026-11-29）。
+- AOSP 的 `system/core/fs_mgr/liblp`（`metadata_format.h`、`reader.cpp`、`writer.cpp`、`builder.cpp`、`images.cpp`）和 `fs_mgr_dm_linear.cpp`：元数据的格式、校验和读法，第一阶段 init 怎么建 dm-linear（2026-11-29 读的）；meta-oe 的 lvm2 配方：`dmsetup` 在 `libdevmapper` 包里。
+- 6T 认不认自己的 AVB 钥匙（2026-11-29 查的，都是社区的报告，没试）：XDA 论坛的「Re-locking the bootloader on the OnePlus 6t with a self-signed build of LOS」（WhitbyGreg，2020-06，一加 6 和 6T 上试过）；avbroot（GitHub chenxiaolong/avbroot）的 issue #299「Supported devices」（一加 6、6T，用户报告，2025-09 又有人确认）；AOSP 的「Device state」文档（解锁的 bootloader 验不过也启动）。
+- linux-msm 的 rmtfs、tqftpserv。
+- §8（2026-11-29 读的公开资料，没在板子上核对）：高通 ABL（同上）的 `QcomModulePkg/Library/avb/OEMPublicKey.h`（编进去的 AVB 公钥）、`FastbootCmds.c` 的 `ReadAllowUnlockValue`（允许解锁的那一位在 `frp` 里）；AOSP 的文档：锁着和解锁的设备上 fastboot 的规矩、解锁时清数据、`avb_custom_key`、启动状态、恢复（recovery）、Rescue Party；linux-msm 的 `diag`（`diag-router`，BSD-3-Clause，经 USB FunctionFS 转发 Diag）；GSMA 的 TAC 分配（发号机构，国内是电信终端产业协会 TAF；品牌的所有者申请）。高通的安全启动（PBL、QFPROM 里的 OEM 公钥哈希、Sectools）、EDL 和 firehose、`partition.xml` 和 `ptool.py`、QPST 和 QDART 照公开的说明和厂商资料的摘要写，各处标了**未核实**的到板子上核对。
