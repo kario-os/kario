@@ -1,0 +1,14 @@
+# First tries of the A/B layout on a phone (39-oneplus-6t.md §15): the boot
+# log on the screen (as boot-log.yml: console=tty0) and phone.debug=hold on
+# the A/B boot image's command line, so a start that fails holds with a shell
+# on a USB serial console instead of rebooting (slot-init's debug_hold) and
+# the bootloader counts no try. Never for a product or daily image.
+#   make yocto-build WORK=... KASFILE=yocto/kas/phone-fajita-ab.yml SKU=oneplus-fajita-t9 \
+#     KASEXTRA=yocto/kas/ab-debug.yml
+header:
+  version: 14
+
+local_conf_header:
+  zz-ab-debug: |
+    PHONE_BOOT_LOG = "1"
+    PHONE_ABBOOT_CMDLINE:append = " phone.debug=hold"
