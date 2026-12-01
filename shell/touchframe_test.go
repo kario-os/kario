@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -106,7 +109,8 @@ func fakeHit(f *Frame, l *Layout, cells []LayoutKey, x, y, w, h float64) TouchHi
 // minute, every frame late, could keep the frame on screen ahead of the
 // layouts. PHONE_FAKE_TOUCH "numbered" sends a layout for every frame and
 // says which it is of; "plain", a renderer from before the frames'
-// numbers, one when the geometry changed, without.
+// numbers, one when the geometry changed, without. Once the file
+// PHONE_FAKE_TOUCH_STOP names is there, it lays out no frame more.
 func TestFakeTouchRenderer(t *testing.T) {
 	mode := os.Getenv("PHONE_FAKE_TOUCH")
 	if mode == "" {
@@ -114,6 +118,7 @@ func TestFakeTouchRenderer(t *testing.T) {
 	}
 	late, _ := strconv.Atoi(os.Getenv("PHONE_FAKE_TOUCH_LATE"))
 	answer, _ := strconv.Atoi(os.Getenv("PHONE_FAKE_TOUCH_ANSWER"))
+	stop := os.Getenv("PHONE_FAKE_TOUCH_STOP")
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
 	sc.Scan()
@@ -167,6 +172,9 @@ func TestFakeTouchRenderer(t *testing.T) {
 			if mode == "plain" && reflect.DeepEqual(l, sent) {
 				continue
 			}
+			if _, err := os.Stat(stop); stop != "" && err == nil {
+				continue
+			}
 			sent = l
 			msg := map[string]any{"t": "layout", "layout": l}
 			if mode == "numbered" {
@@ -204,7 +212,9 @@ func fakeTouchSteps(t *testing.T, mode string, late int, s ui.Screen) (*Runner, 
 	t.Setenv("PHONE_FAKE_TOUCH", mode)
 	t.Setenv("PHONE_FAKE_TOUCH_LATE", strconv.Itoa(late))
 	r, step, show := appSteps(t, s, os.Args[0], "-test.run=^TestFakeTouchRenderer$")
-	r.touchReady()
+	if err := r.touchReady("touch"); err != nil {
+		t.Fatal(err)
+	}
 	return r, step, show
 }
 
@@ -307,6 +317,37 @@ func TestTouchscreenWaitsForTheFrameOnScreen(t *testing.T) {
 	step("wait", "device: name")
 	step("touchscreen", "swipe 60 150 60 110 200")
 	focusedOn(t, r, "account")
+}
+
+// A touch step on a renderer that never lays out the frame on screen
+// fails at once, saying so, and touches nothing: it went on, and the
+// failure showed later as a tap on another row. The touchscreen's step
+// the same, before it asks for the finger.
+func TestTouchStepFailsWhereTheFrameIsNeverLaidOut(t *testing.T) {
+	if !alone(t) {
+		return
+	}
+	stop := filepath.Join(t.TempDir(), "stop")
+	t.Setenv("PHONE_FAKE_TOUCH_STOP", stop)
+	r, step, show := fakeTouchSteps(t, "numbered", 0, hinted("Hold the phone to your ear to talk"))
+	step("touch", "tap row Third")
+	focusedOn(t, r, "third")
+	saved, savedWatch := touchscreens, watchTouch
+	t.Cleanup(func() { touchscreens, watchTouch = saved, savedWatch })
+	touchscreens = func() []string { return []string{"/dev/input/event9"} }
+	watchTouch = func(string) (*input.TouchWatcher, error) { return nil, errors.New("the finger asked for") }
+	if err := os.WriteFile(stop, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	show(hinted("Speaker"))
+	step("wait", "Speaker")
+	for _, cmd := range []string{"touch", "touchscreen"} {
+		played := r.GUI.played
+		err := r.step(cmd, "tap 120 100")
+		if want := cmd + ": the renderer has not laid out the frame on screen"; err == nil || !strings.HasPrefix(err.Error(), want) || r.GUI.played != played {
+			t.Errorf("%s: %v, %d phases played; want %q…, none played", cmd, err, r.GUI.played-played, want)
+		}
+	}
 }
 
 // The on-screen keypad's keys too: the text keypad (the 9-key pad

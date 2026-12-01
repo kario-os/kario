@@ -1228,5 +1228,7 @@
   "Some files were repaired": "有些文件修复过了",
   "The phone switched off unexpectedly; its storage was checked and repaired as it started again.": "手机意外关机了，再开机时检查并修复了存储。",
   "The phone's storage has errors": "手机的存储有错误",
-  "The phone switched off unexpectedly, and the check as it started again could not repair its storage. Back up what matters to you.": "手机意外关机了，再开机时的检查没能修好存储。请备份重要的内容。"
+  "The phone switched off unexpectedly, and the check as it started again could not repair its storage. Back up what matters to you.": "手机意外关机了，再开机时的检查没能修好存储。请备份重要的内容。",
+  "The system stopped responding and has been restarted": "系统界面刚才没有响应，已经重新启动",
+  "The system quit unexpectedly and has been restarted": "系统界面刚才意外退出，已经重新启动"
 }

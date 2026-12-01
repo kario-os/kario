@@ -17,8 +17,8 @@ import (
 )
 
 // revokeGateway hands out tokens as the gateway does, the app's install
-// count in them (push.TokenAt), a revoke counting one more; while down it
-// answers nothing but errors.
+// count in them (push.TokenAt), a revoke counting one more and answered
+// with the new count; while down it answers nothing but errors.
 type revokeGateway struct {
 	*httptest.Server
 	mu   sync.Mutex
@@ -42,6 +42,7 @@ func newRevokeGateway(t *testing.T) *revokeGateway {
 			_ = json.NewEncoder(w).Encode(map[string]string{"token": fmt.Sprintf("t-%s-%d", q.App, g.gen[q.App])})
 		case "/v1/device/revoke":
 			g.gen[q.App]++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "gen": g.gen[q.App]})
 		}
 	}))
 	t.Cleanup(g.Close)

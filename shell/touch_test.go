@@ -1258,7 +1258,9 @@ func TestTouchFlickFlingsByItsOwnTimes(t *testing.T) {
 		step("at", "sys.idle")
 		step("touch", "tap 50% -6")
 		step("at", "sys.menu")
-		r.touchReady()
+		if err := r.touchReady("touch"); err != nil {
+			t.Fatal(err)
+		}
 		at := time.Duration(0)
 		for i, y := range []float64{250, 240, 230, 220, 210} {
 			phase := "move"

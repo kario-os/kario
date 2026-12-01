@@ -31,11 +31,13 @@ import (
 // (acknowledged and collapsed IDs leave tombstones so a late copy cannot
 // bring them back), an install generation only grows and takes the
 // messages of earlier installs with it (a message carries the install it
-// was taken for, so a late copy of one is refused). An instance merges a
-// peer's snapshot when it starts and every half minute, which repairs what
-// a dropped connection lost. The token signing key is derived from the
-// cluster secret, so a token from one instance is valid at all. The
-// instance holding a device's connection delivers its messages.
+// was taken for, so a late copy of one is refused; a push with a token of
+// a later install raises it before the operation arrives). An instance
+// merges a peer's snapshot when it starts and every half minute, which
+// repairs what a dropped connection lost. The token signing key is
+// derived from the cluster secret, so a token from one instance is valid
+// at all. The instance holding a device's connection delivers its
+// messages.
 
 const (
 	outboxSize  = 4096

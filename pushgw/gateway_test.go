@@ -42,8 +42,11 @@ func TestRevokeOnUninstall(t *testing.T) {
 	if code := send(first); code != http.StatusOK {
 		t.Fatalf("push with a fresh token: %d", code)
 	}
-	if rec := do(t, g.revoke, dev); rec.Code != http.StatusOK {
-		t.Fatalf("revoke: %d %s", rec.Code, rec.Body)
+	for want := 1; want <= 2; want++ {
+		var rev struct{ Gen int }
+		if rec := do(t, g.revoke, dev); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &rev) != nil || rev.Gen != want {
+			t.Fatalf("revoke: %d %s, want generation %d", rec.Code, rec.Body, want)
+		}
 	}
 	if code := send(first); code != http.StatusGone {
 		t.Fatalf("push with a revoked token: %d, want 410", code)

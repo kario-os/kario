@@ -280,7 +280,7 @@ func (c *Core) speakNode(v *View, n *ui.Node) spokenItem {
 // readOverlay is how the reader says a system dialog or menu: its title
 // and text, and the menu entry or button chosen.
 func (c *Core) readOverlay(o overlay) (place, title, focus string, item spokenItem) {
-	place = fmt.Sprintf("overlay:%p", o)
+	place = fmt.Sprintf("overlay:%d", c.overlaySerial[o])
 	if a, ok := o.(*anrOverlay); ok {
 		o = &a.confirmOverlay
 	}

@@ -347,8 +347,11 @@ func (r *Runner) behind(what string, l *Layout) error {
 // touchscreen): a drag scrolls the body as the layout the Shell has shows
 // it (dragScroll), and one of an earlier frame of the page (an app just
 // opened filling in its rows) has the rows elsewhere. The standby and boot
-// screens have no layout.
-func (r *Runner) touchReady() {
+// screens have no layout; a renderer that takes no touch lays out only
+// frames whose geometry changed, and play names it. One that never lays
+// out the frame on screen fails the step (what) here, not as a touch on
+// another row.
+func (r *Runner) touchReady(what string) error {
 	for end := time.Now().Add(2 * bootDuration); r.C.BootProgress() >= 0 && time.Now().Before(end); {
 		r.pump(50 * time.Millisecond)
 	}
@@ -356,10 +359,15 @@ func (r *Runner) touchReady() {
 		r.pump(d)
 	}
 	r.drawNow()
-	r.waitFor(func(string) bool {
-		l, g := r.C.layout, r.GUI
-		return l == nil || g == nil || g.place.idle || g.place.boot || !r.layoutBehind(l)
-	}, 3000)
+	var l *Layout
+	if _, ok := r.waitFor(func(string) bool {
+		g := r.GUI
+		l = r.C.layout
+		return l == nil || g == nil || !g.info.Has("touch") || g.place.idle || g.place.boot || !r.layoutBehind(l)
+	}, 3000); !ok {
+		return r.behind(what, l)
+	}
+	return nil
 }
 
 // playGap: after each phase played the Shell takes the renderer's answer
@@ -409,7 +417,9 @@ func (r *Runner) touch(arg string) error {
 	if err != nil {
 		return err
 	}
-	r.touchReady()
+	if err := r.touchReady("touch"); err != nil {
+		return err
+	}
 	p, at := g.pts[0], time.Duration(0)
 	if err := r.play("down", p[0], p[1], at); err != nil {
 		return err
@@ -469,7 +479,9 @@ func (r *Runner) touchscreen(arg string) error {
 	if len(nodes) == 0 {
 		return fmt.Errorf("touchscreen: no input device is a touchscreen")
 	}
-	r.touchReady()
+	if err := r.touchReady("touchscreen"); err != nil {
+		return err
+	}
 	w, h := r.touchSize()
 	along := func(v int32, rg input.Range, of float64) float64 {
 		return (float64(v-rg.Min) + 0.5) / (float64(rg.Max-rg.Min) + 1) * of

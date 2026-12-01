@@ -127,8 +127,9 @@ const (
 	PushRegister = "register"
 	// PushUnregister {app}: the app was uninstalled. Its token is voided
 	// at the gateway, from a record pushd keeps until the gateway took it,
-	// and before the next register of the same app; asking again, or for
-	// an app never registered, is no error.
+	// and before the next register of the same app; until then the app's
+	// messages are the old install's and none reaches the Shell. Asking
+	// again, or for an app never registered, is no error.
 	PushUnregister  = "unregister"
 	PushRadioActive = "radio_active"
 	PushPending     = "pending"

@@ -20,7 +20,9 @@
 # and the root slot are written together, and the descriptor is the one of
 # the root file system built with this kernel); a slot that fails reboots,
 # for the bootloader to count the try and turn to the other slot once its
-# tries are spent. The data partition goes on /var/lib, made on the first
+# tries are spent; one marked successful, whose tries it does not count,
+# is first given up for the other where that is marked successful too
+# (give_up). The data partition goes on /var/lib, made on the first
 # boot; the persistent area is the state partition where the board has one,
 # else /var/lib/slots on the data partition.
 # In the userdata layout (the boot image's ramdisk says so, phone-bootimg):
@@ -162,6 +164,36 @@ keep_booted() {
 	sync
 }
 
+# give_up <slot>: where the bootloader keeps the slot, slot <slot> failed
+# verification and the phone reboots. ABL counts no tries of a slot marked
+# successful (43-phone-partitions.md §3.3) and would start it again at
+# every boot, so that slot is marked unbootable (no longer successful)
+# and the other made active, on trial with all its tries as fastboot
+# set_active leaves it, for ABL to start next. Only when the other is
+# marked successful (the system before; OxygenOS or the userdata layout's
+# Kario after the first A/B flash), when the root slot was there to fail
+# (not a partition the kernel had not found), and when boot_<slot> carries
+# this very boot image, its descriptor's root hash: an A/B boot image
+# started from RAM with fastboot boot over another system writes nothing.
+give_up() {
+	[ "$(phone-abslot get-state "$1" 2> /dev/null)" = good ] || return 0
+	to=a
+	[ "$1" = a ] && to=b
+	hash=$(sed -n 's/^root_hash=\([0-9a-f]\{64\}\)$/\1/p' /etc/phone/rootfs.verity 2> /dev/null)
+	boot=$(part "boot_$1")
+	if [ -z "$(part "${root_part}_$1")" ]; then
+		log "slot $1, marked successful: no partition ${root_part}_$1, the slots left as they are"
+	elif [ -z "$hash" ] || [ -z "$boot" ] || ! grep -q "root_hash=$hash" "$boot" 2> /dev/null; then
+		log "slot $1, marked successful: boot_$1 is not this boot image (started with fastboot boot?), the slots left as they are"
+	elif [ "$(phone-abslot get-state "$to" 2> /dev/null)" != good ]; then
+		log "slot $1, marked successful, failed verification; slot $to is not marked successful: nowhere to turn, the slots left as they are"
+	elif phone-abslot set-active "$to" > /dev/null 2> /dev/kmsg && phone-abslot mark-unbootable "$1" > /dev/null 2> /dev/kmsg; then
+		log "slot $1, marked successful, failed verification: marked unbootable, slot $to made active for the bootloader to start"
+	else
+		log "slot $1, marked successful, failed verification: cannot change the slots"
+	fi
+}
+
 . /usr/lib/phone/slot-abl
 . /usr/lib/phone/slot-avb
 . /usr/lib/phone/slot-choose
@@ -237,8 +269,9 @@ if [ "$slots" = abl ]; then
 		rescue "$why" ""
 	fi
 	if ! open_slot "$slot" "$(part "${root_part}_$slot")" /etc/phone/rootfs.verity; then
+		give_up "$slot"
 		debug_hold "slot $slot does not start (${root_part}_$slot: $(part "${root_part}_$slot"))"
-		log "slot $slot does not start: rebooting in 10 s, the bootloader counts the try"
+		log "slot $slot does not start: rebooting in 10 s"
 		sleep 10
 		reboot -f 2> /dev/null || echo b > /proc/sysrq-trigger
 		exec sh

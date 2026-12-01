@@ -6,12 +6,15 @@ RAUC's backend for that slot, rauc-abl, is kario-bsp's (its
 tests/rauc-abl-test.py)."""
 import hashlib
 import os
+import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sku  # noqa: E402
@@ -360,6 +363,307 @@ class Fallback(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("cannot record slot a as marked good", r.stderr)
         self.assertEqual(self.rauc("get-state", "a").stdout, "good\n")
+
+
+# Byte 6 of a GPT entry's attributes, as ABL keeps the A/B slot in it.
+SS = 4096
+PRIORITY, ACTIVE, RETRIES, SUCCESSFUL, UNBOOTABLE = 0x03, 0x04, 0x38, 0x40, 0x80
+
+
+def abslot_source():
+    """kario-bsp's phone-abslot, from the layers KARIO_BSP_LAYERS names
+    (make sku-check gives them)."""
+    for layer in filter(None, os.environ.get(sku.BSP_LAYERS, "").split(os.pathsep)):
+        src = os.path.join(layer, "recipes-bsp", "phone-qcom", "files", "abslot.c")
+        if os.path.exists(src):
+            return src
+    return None
+
+
+def gpt_disk(path, parts):
+    """A GPT disk of SS-byte sectors (the 6T's UFS) with the named entries,
+    each with its byte 6, in the primary GPT and the backup."""
+    n, size = 128, 128
+    elbas = n * size // SS
+    total = 2 + elbas + len(parts) + elbas + 1
+    back = total - 1 - elbas
+    ents = bytearray(n * size)
+    for i, (name, a6) in enumerate(parts):
+        e = i * size
+        ents[e:e + 32] = bytes([0xaf]) * 16 + bytes([i + 1]) * 16
+        struct.pack_into("<QQQ", ents, e + 32, 2 + elbas + i, 2 + elbas + i, a6 << 48)
+        nm = name.encode("utf-16-le")
+        ents[e + 56:e + 56 + len(nm)] = nm
+    img = bytearray(total * SS)
+    for lba, alt, at in ((1, total - 1, 2), (total - 1, 1, back)):
+        h = bytearray(92)
+        struct.pack_into("<8sIIIIQQQQ", h, 0, b"EFI PART", 0x00010000, 92, 0, 0, lba, alt, 2 + elbas, back - 1)
+        struct.pack_into("<QIII", h, 72, at, n, size, zlib.crc32(ents))
+        struct.pack_into("<I", h, 16, zlib.crc32(h))
+        img[lba * SS:lba * SS + 92] = h
+        img[at * SS:at * SS + len(ents)] = ents
+    with open(path, "wb") as f:
+        f.write(img)
+
+
+def gpt_attrs(path, change=None):
+    """Byte 6 of each named entry in the primary GPT and the backup, each
+    checked against its CRCs; with change ({name: byte}), those written
+    first and the CRCs made again, as the bootloader writes them."""
+    with open(path, "rb") as f:
+        data = bytearray(f.read())
+    out = []
+    for lba in (1, struct.unpack_from("<Q", data, SS + 32)[0]):
+        h = lba * SS
+        at, n, size, ecrc = struct.unpack_from("<QIII", data, h + 72)
+        names = {data[at * SS + i * size + 56:at * SS + i * size + 128].decode("utf-16-le").rstrip("\0"): at * SS + i * size + 54
+                 for i in range(n)}
+        names.pop("", None)
+        if change:
+            for name, v in change.items():
+                data[names[name]] = v
+            struct.pack_into("<I", data, h + 88, zlib.crc32(data[at * SS:at * SS + n * size]))
+            struct.pack_into("<I", data, h + 16, 0)
+            struct.pack_into("<I", data, h + 16, zlib.crc32(data[h:h + 92]))
+        hdr = bytearray(data[h:h + 92])
+        crc = struct.unpack_from("<I", hdr, 16)[0]
+        struct.pack_into("<I", hdr, 16, 0)
+        assert zlib.crc32(hdr) == crc, f"header CRC at LBA {lba}"
+        assert zlib.crc32(data[at * SS:at * SS + n * size]) == struct.unpack_from("<I", data, h + 88)[0], f"entries CRC at LBA {lba}"
+        out.append({name: data[off] for name, off in names.items()})
+    if change:
+        with open(path, "wb") as f:
+            f.write(data)
+    return out
+
+
+def newc(files):
+    """A cpio archive in the newc format, as phone-abboot.bbclass packs the
+    descriptor."""
+    out = bytearray()
+    for i, (name, data) in enumerate(files + [("TRAILER!!!", b"")], 1):
+        nm = name.encode() + b"\0"
+        out += b"070701" + b"".join(b"%08X" % v for v in (i, 0o100644 if data else 0, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nm), 0))
+        out += nm + bytes(-(110 + len(nm)) % 4)
+        out += data + bytes(-len(data) % 4)
+    return bytes(out)
+
+
+def descriptor(root):
+    return f"data_blocks=150\nhash_offset=614400\nsalt=00\nroot_hash={root}\n".encode()
+
+
+def boot_image(desc=None):
+    """A boot partition's contents: an Android boot image's header page and
+    kernel, then (an A/B boot image, phone-abboot.bbclass) the descriptor's
+    uncompressed cpio before the compressed initramfs."""
+    rng = random.Random(len(desc or b""))
+    out = b"ANDROID!" + bytes(SS - 8) + rng.randbytes(256 * 1024)
+    if desc:
+        out += newc([("etc/phone/rootfs.verity", desc), ("etc/phone/rootfs.verity.sig", rng.randbytes(1200))])
+    return out + b"\x1f\x8b\x08\x00" + rng.randbytes(256 * 1024)
+
+
+@unittest.skipUnless(shutil.which(os.environ.get("CC", "cc")), "no C compiler")
+class AblGivesUp(unittest.TestCase):
+    """phone-initramfs where ABL keeps the slot, when the slot started fails
+    verification: slot-init's own code before its reboot, with open_slot a
+    stand-in that fails, kario-bsp's phone-abslot on a GPT disk image, and
+    ABL as read from Qualcomm's source (kario-bsp's tests/rauc-abl-test.py
+    models it so too; 39-oneplus-6t.md §15.4 is the phone's word). ABL
+    counts no tries of a slot marked successful, so slot-init gives that
+    one up for the other, when the other is marked successful and when
+    the slot's boot partition carries this very boot image; a slot on
+    trial is left to ABL's tries."""
+
+    ROOT = "5e" * 32
+
+    @classmethod
+    def setUpClass(cls):
+        src = abslot_source()
+        if not src:
+            raise unittest.SkipTest(f"no kario-bsp ({sku.BSP_LAYERS}: make sku-check gives it)")
+        cls.tmp = tempfile.mkdtemp()
+        cls.tool = os.path.join(cls.tmp, "phone-abslot")
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", cls.tool, src], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.sys, self.dev, self.bin, self.etc = (os.path.join(self.dir, d) for d in ("sys", "dev", "bin", "etc"))
+        for d in (self.dev, self.bin, self.etc):
+            os.makedirs(d)
+        self.ops, self.kmsg = os.path.join(self.dir, "ops"), os.path.join(self.dir, "kmsg")
+        self.disk, self.cmdline = os.path.join(self.dir, "disk.img"), os.path.join(self.dir, "cmdline")
+        with open(self.cmdline, "w") as f:
+            f.write("root=/dev/dm-0 phone.layout=ab root=PARTUUID=92049492-a5ea-df35-d8ed-7572de28983a\n")
+        with open(os.path.join(self.etc, "rootfs.verity"), "wb") as f:
+            f.write(descriptor(self.ROOT))
+        with open(os.path.join(self.etc, "partitions.conf"), "w") as f:
+            f.write(sku.partitions_conf(sku.load("boards", "oneplus-fajita")))
+        for name, body in {"sleep": "", "reboot": f'echo "reboot $*" >> {self.ops}\n', "sh": f'echo "a shell" >> {self.ops}\n',
+                           "phone-abslot": f'echo "phone-abslot $*" >> {self.ops}\n'
+                                           f'exec {self.tool} --disk {self.disk} --sector-size {SS} --cmdline {self.cmdline} "$@"\n'}.items():
+            with open(os.path.join(self.bin, name), "w") as f:
+                f.write("#!/bin/sh\n" + body)
+            os.chmod(os.path.join(self.bin, name), 0o755)
+        for devname, partname in (("sde11", "boot_a"), ("sde12", "boot_b"), ("sda3", "system_a"), ("sda4", "system_b"),
+                                  ("sda17", "userdata")):
+            self.part(devname, partname)
+        for s in "ab":
+            self.write_boot(s, boot_image(descriptor(self.ROOT)))
+
+    def part(self, devname, partname):
+        d = os.path.join(self.sys, "class", "block", devname)
+        os.makedirs(d)
+        with open(os.path.join(d, "uevent"), "w") as f:
+            f.write(f"MAJOR=8\nMINOR=1\nDEVNAME={devname}\nDEVTYPE=partition\nPARTN=1\nPARTNAME={partname}\n")
+        open(os.path.join(self.dev, devname), "wb").close()
+
+    def write_boot(self, slot, data):
+        with open(os.path.join(self.dev, {"a": "sde11", "b": "sde12"}[slot]), "wb") as f:
+            f.write(data)
+
+    def gpt(self, a, b):
+        gpt_disk(self.disk, [("boot_a", a), ("boot_b", b), ("system_a", 0), ("system_b", 0), ("userdata", 0)])
+
+    def image(self):
+        with open(self.disk, "rb") as f:
+            return f.read()
+
+    def slots(self):
+        prim, back = gpt_attrs(self.disk)
+        self.assertEqual(prim, back)
+        self.assertEqual((prim["system_a"], prim["system_b"], prim["userdata"]), (0, 0, 0))
+        return prim["boot_a"], prim["boot_b"]
+
+    def abl(self):
+        """ABL starting the phone: the active slot starts, and spends a try
+        when it is not marked successful; one marked unbootable, or with no
+        try left and not successful, is marked unbootable and the other made
+        active, if that one can start; with neither, fastboot (None)."""
+        a = dict(zip("ab", self.slots()))
+        slot = "a" if a["a"] & ACTIVE else "b"
+        other = "b" if slot == "a" else "a"
+
+        def can(v):
+            return not v & UNBOOTABLE and v & (SUCCESSFUL | RETRIES)
+        if not can(a[slot]):
+            if not can(a[other]):
+                return None
+            gpt_attrs(self.disk, {"boot_" + slot: (a[slot] | UNBOOTABLE) & ~(ACTIVE | RETRIES),
+                                  "boot_" + other: a[other] | ACTIVE | PRIORITY})
+            slot = other
+        v = gpt_attrs(self.disk)[0]["boot_" + slot]
+        if not v & SUCCESSFUL:
+            gpt_attrs(self.disk, {"boot_" + slot: v - 0x08})
+        return slot
+
+    def start(self):
+        """slot-init on a slot that fails verification: what it ran (ops)
+        and its log; it always ends in the reboot."""
+        with open(os.path.join(FILES, "slot-init")) as f:
+            init = f.read()
+        funcs = init[init.index("# debug_hold <why>"):init.index(". /usr/lib/phone/slot-abl")]
+        at = init.index('\tif ! open_slot "$slot" "$(part "${root_part}_$slot")" /etc/phone/rootfs.verity; then\n')
+        block = init[at:init.index("\n\tfi\n", at) + 4]
+        script = (funcs + f'. "{FILES}/slot-abl"\n'
+                  'log() { echo "phone-initramfs: $*" > /dev/kmsg; }\n'
+                  'parts_conf /etc/phone/partitions.conf\n'
+                  'open_slot() { echo "open_slot $1 $2" >> "$OPS"; return 1; }\n'
+                  'slot=$(phone-abslot booted)\n' + block)
+        script = (script.replace("/etc/phone/", self.etc + "/").replace("/proc/cmdline", self.cmdline)
+                  .replace("> /dev/kmsg", ">> /dev/kmsg").replace("/dev/kmsg", self.kmsg))
+        for f in (self.ops, self.kmsg):
+            if os.path.exists(f):
+                os.remove(f)
+        r = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           env={"PATH": self.bin + os.pathsep + os.environ["PATH"], "PHONE_SYSFS": self.sys,
+                                "PHONE_DEV": self.dev, "OPS": self.ops})
+        with open(self.ops) as f:
+            ops = f.read().splitlines()
+        with open(self.kmsg) if os.path.exists(self.kmsg) else open(os.devnull) as f:
+            log = f.read()
+        self.assertEqual(ops[-2:], ["reboot -f", "a shell"], r.stderr + log)
+        return [o for o in ops if o.split()[:2] != ["phone-abslot", "get-state"] and o != "phone-abslot booted"], log
+
+    def mark_good(self, slot):
+        """phone-ota-good's mark through rauc-abl."""
+        subprocess.run([self.tool, "--disk", self.disk, "--sector-size", str(SS), "mark-good", slot], check=True, capture_output=True)
+
+    def test_the_good_slot_failing_is_given_up_for_the_other(self):
+        for bad, other in (("a", "b"), ("b", "a")):
+            # The good slot: active, priority 3, one of its tries spent before
+            # the health check marked it successful; the other, the system
+            # before, priority 2 and still successful, as set_active left it.
+            self.gpt(**{bad: ACTIVE | PRIORITY | 6 << 3 | SUCCESSFUL, other: 2 | 7 << 3 | SUCCESSFUL})
+            self.assertEqual(self.abl(), bad)
+            ops, log = self.start()
+            self.assertEqual(self.abl(), other, log)
+            self.assertIn(f"slot {bad}, marked successful, failed verification: marked unbootable, slot {other} made active "
+                          "for the bootloader to start", log)
+            self.assertEqual(ops, [f"open_slot {bad} {self.dev}/sda{3 if bad == 'a' else 4}", f"phone-abslot set-active {other}",
+                                   f"phone-abslot mark-unbootable {bad}", "reboot -f", "a shell"])
+            # The slot given up: unbootable, no longer successful; the other
+            # on trial, one of its 7 tries spent, until its health check.
+            want = {bad: UNBOOTABLE | 6 << 3 | 2, other: ACTIVE | PRIORITY | 6 << 3}
+            self.assertEqual(self.slots(), (want["a"], want["b"]))
+            self.mark_good(other)
+            self.assertEqual([self.abl() for _ in range(3)], [other] * 3)
+
+    def test_started_from_ram_over_another_system_writes_nothing(self):
+        """fastboot boot of an A/B boot image while the slot holds another
+        system (OxygenOS, the userdata layout, another build): its boot
+        partition does not carry this image's descriptor."""
+        for boot in (boot_image(), boot_image(descriptor("a7" * 32))):
+            self.gpt(a=ACTIVE | PRIORITY | 6 << 3 | SUCCESSFUL, b=2 | 7 << 3 | SUCCESSFUL)
+            self.write_boot("a", boot)
+            before = self.image()
+            ops, log = self.start()
+            self.assertEqual(ops[1:], ["reboot -f", "a shell"])
+            self.assertIn("slot a, marked successful: boot_a is not this boot image (started with fastboot boot?), "
+                          "the slots left as they are", log)
+            self.assertEqual(self.image(), before)
+
+    def test_nowhere_to_turn(self):
+        """The other slot is not marked successful: unbootable (an install cut
+        short), on trial with tries left (both slots set active by hand), or
+        with none left."""
+        for b in (UNBOOTABLE | 7 << 3 | 2, 7 << 3 | 2, 2):
+            self.gpt(a=ACTIVE | PRIORITY | 6 << 3 | SUCCESSFUL, b=b)
+            before = self.image()
+            ops, log = self.start()
+            self.assertEqual(ops[1:], ["reboot -f", "a shell"])
+            self.assertIn("slot a, marked successful, failed verification; slot b is not marked successful: nowhere to turn", log)
+            self.assertEqual(self.image(), before)
+
+    def test_no_root_partition_writes_nothing(self):
+        """The kernel did not find system_a (a UFS slow to come up): not the
+        slot's fault, so it is started again."""
+        shutil.rmtree(os.path.join(self.sys, "class", "block", "sda3"))
+        self.gpt(a=ACTIVE | PRIORITY | 6 << 3 | SUCCESSFUL, b=2 | 7 << 3 | SUCCESSFUL)
+        before = self.image()
+        ops, log = self.start()
+        self.assertEqual(ops, ["open_slot a ", "reboot -f", "a shell"])
+        self.assertIn("slot a, marked successful: no partition system_a, the slots left as they are", log)
+        self.assertEqual(self.image(), before)
+        self.assertEqual(self.abl(), "a")
+
+    def test_a_slot_on_trial_is_left_to_the_bootloader(self):
+        """An update that does not verify: ABL spends its 7 tries, then
+        turns to the good slot, as before."""
+        self.gpt(a=2 | 6 << 3 | SUCCESSFUL, b=ACTIVE | PRIORITY | 7 << 3)
+        boots = []
+        while len(boots) < 10 and (not boots or boots[-1] == "b"):
+            boots.append(self.abl())
+            if boots[-1] == "b":
+                self.assertEqual(self.start()[0], ["open_slot b " + self.dev + "/sda4", "reboot -f", "a shell"])
+        self.assertEqual(boots, ["b"] * 7 + ["a"])
+        self.assertEqual(self.slots()[1] & UNBOOTABLE, UNBOOTABLE)
 
 
 class SlotAbl(unittest.TestCase):

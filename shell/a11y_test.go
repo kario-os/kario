@@ -310,6 +310,41 @@ func TestScreenReaderLeavesOnDemand(t *testing.T) {
 	}
 }
 
+// A dialog that closes and another that opens before the reader looks
+// again are two, and both are said, though the second may get the
+// address of the first: here it is put there, as the allocator may. The
+// "not responding" dialog is said by the confirmation inside it.
+func TestScreenReaderDialogAtTheAddressOfOneGone(t *testing.T) {
+	for _, anr := range []bool{false, true} {
+		c, _ := readerCore(t)
+		_ = c.onLoop(func() error {
+			_ = c.settingsSet(ui.SettingScreenReader, 1)
+			c.Render()
+			at := &anrOverlay{}
+			show := func(text string) string {
+				*at = anrOverlay{confirmOverlay: confirmOverlay{text: text}}
+				var o overlay = &at.confirmOverlay
+				if anr {
+					o = at
+				}
+				c.pushOverlay(o)
+				n := len(said(c, 0))
+				c.Render()
+				got := said(c, 0)[n:]
+				c.popOverlay(o)
+				return strings.Join(got, "|")
+			}
+			yes, no := (&confirmOverlay{}).labels()
+			for _, text := range []string{"Delete the photo?", "Forget the network?"} {
+				if got, want := show(text), tr.T("%s, %s", text, tr.T("OK: %s; Back: %s", yes, no)); got != want {
+					t.Errorf("ANR %v: %q at the address of the one before said %q, want %q", anr, text, got, want)
+				}
+			}
+			return nil
+		})
+	}
+}
+
 // The shortcut does what Settings chose: the magnifier (the frame zooms
 // around the focus), the screen reader or colour inversion on and off.
 func TestA11yShortcut(t *testing.T) {

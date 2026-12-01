@@ -11111,6 +11111,20 @@ key enter
 wait 77
 key f4
 
+== Shell 被看门狗重启后说一次：systemd 记下 Shell 因看门狗停下（phone-display.service 的 ExecStopPost 写进崩溃记录），重启后的 Shell 开机动画放完后在待机界面上说一次「系统界面刚才没有响应，已经重新启动」；同一次开机里再重启（没有新的记录）不再说
+require-restart
+key f4
+at sys.idle
+shell-stopped watchdog
+shell-restart
+at sys.idle 10000
+wait 系统界面刚才没有响应，已经重新启动
+shell-restart
+at sys.idle 10000
+no-toast 系统界面刚才没有响应 4000
+shell-stopped clear
+key f4
+
 == 音乐：音乐目录里的 MP3、Opus 和 Vorbis 排在曲库最前面，边解码边播放
 require-audio
 music-import

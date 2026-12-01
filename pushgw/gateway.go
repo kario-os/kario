@@ -12,7 +12,7 @@
 //	POST /v1/device/heartbeat {device, secret, heartbeat_ms}   change the live connection's interval
 //	POST /v1/device/token     {device, secret, app} -> {token}
 //	POST /v1/device/ack       {device, secret, id}
-//	POST /v1/device/revoke    {device, secret, app}
+//	POST /v1/device/revoke    {device, secret, app} -> {ok, gen}
 //
 // With a trust root a device must register first: a keystored attestation,
 // chained to the manufacturer root, of its push identity. Without it devices
@@ -449,11 +449,18 @@ func (g *Gateway) queue(w http.ResponseWriter, s push.Send, dev, app string, gen
 		fail(w, http.StatusNotFound, errors.New("unknown device"))
 		return
 	}
-	if gen != d.Installs[app] {
+	if gen < d.Installs[app] {
 		g.mu.Unlock()
 		// The app was uninstalled: the server should forget this token.
 		fail(w, http.StatusGone, errors.New("push token revoked (app uninstalled)"))
 		return
+	}
+	if gen > d.Installs[app] {
+		// A token is signed for the app's current install only: another
+		// instance took revokes this one has not heard of yet.
+		dropped := g.applyInstalls(dev, app, gen)
+		g.replicate(op{Kind: "installs", Device: dev, App: app, N: gen})
+		log.Printf("device %s: install %d of %s learned from its token, %d queued messages dropped", dev, gen, app, dropped)
 	}
 	g.seq++
 	m := push.Message{ID: fmt.Sprintf("m%d-%s%d", now.Unix(), g.node, g.seq), App: app, Gen: gen, Kind: s.Kind, Title: s.Title, Body: s.Body,
@@ -591,7 +598,8 @@ func (g *Gateway) token(w http.ResponseWriter, r *http.Request) {
 }
 
 // revoke voids an app's tokens on a device (the app was uninstalled) and
-// drops the messages queued for it.
+// drops the messages queued for it. It answers the new install generation:
+// the device drops an older message still on its way over the connection.
 func (g *Gateway) revoke(w http.ResponseWriter, r *http.Request) {
 	q, d, err := g.auth(r)
 	if err != nil || q.App == "" {
@@ -605,7 +613,7 @@ func (g *Gateway) revoke(w http.ResponseWriter, r *http.Request) {
 	g.saveLocked()
 	g.mu.Unlock()
 	log.Printf("device %s: tokens of %s revoked, %d queued messages dropped", q.Device, q.App, dropped)
-	reply(w, map[string]bool{"ok": true})
+	reply(w, map[string]any{"ok": true, "gen": n})
 }
 
 func (g *Gateway) ack(w http.ResponseWriter, r *http.Request) {

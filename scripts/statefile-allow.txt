@@ -232,6 +232,10 @@ shell/accounts.go:migrateAccount 1 whole
 # Renamed without fsync at each word picked; statefile.WriteKeep at most
 # once a minute keeps a copy that a torn file reads from.
 ime/user.go:save 2            whole
+# The Shell's stops (crashes/shell.json): renamed without fsync, as systemd
+# waits for the write to restart the Shell; only the boot it names tells
+# the user of it, and a power cut ends that boot. A torn file reads as none.
+hal/lastboot/shellstop.go:renameInto 2 whole
 # A video or a switched file, too big for statefile.Write's []byte: synced
 # (syncFile), renamed into the library, then named by the index, whose
 # statefile.Write syncs the same directory.

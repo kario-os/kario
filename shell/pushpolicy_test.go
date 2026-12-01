@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/kario-os/kario/push"
+	"github.com/kario-os/kario/svc"
 	"github.com/kario-os/kario/ui"
 )
 
@@ -100,6 +102,27 @@ func TestDropCollapsed(t *testing.T) {
 		if pe.Collapse == "unread" {
 			t.Fatal("collapsed push kept")
 		}
+	}
+}
+
+// phone-pushd was down at the uninstall, so the Shell still owes it the
+// app's unregister, and the app is installed again under the id: until
+// pushd took it the Shell gives the new install no token, so a push for the
+// id is the old install's. It does not reach the app. Before, the Shell
+// handed the new install every push pushd sent before the unregister.
+func TestPushForAnUninstallPushdHasNotTaken(t *testing.T) {
+	k := newKeepTest(t)
+	c, a := k.c, k.a
+	c.broker.forgets = loadForgets(filepath.Join(t.TempDir(), "svc-forget.json"), t.Logf)
+	c.broker.forgets.add(a.M.ID, svc.Pushd)
+	c.pushMsg(push.Message{ID: "m1", App: a.M.ID, Data: "for the old install"})
+	if len(a.out) != 0 {
+		t.Fatalf("the reinstalled app got the old install's push: %+v", <-a.out)
+	}
+	c.broker.forgets.done(svc.Pushd, a.M.ID)
+	c.pushMsg(push.Message{ID: "m2", App: a.M.ID, Data: "for the new install"})
+	if len(a.out) != 1 {
+		t.Fatal("the push after pushd took the unregister never reached the app")
 	}
 }
 

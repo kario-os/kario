@@ -111,6 +111,14 @@ func (c *Core) pushMsg(m push.Message) {
 		ack()
 		return
 	}
+	// The app's id was uninstalled and phone-pushd has not taken that yet:
+	// the id gets no token until it has (owedFirst), so the push is the old
+	// install's, whatever is installed under the id now.
+	if c.broker != nil && c.broker.forgets.owes(svc.Pushd, m.App) {
+		c.log.Printf("push %s for %s dropped: for the uninstalled install (phone-pushd not yet told)", m.ID, m.App)
+		ack()
+		return
+	}
 	// The radio is up for this message: due jobs and heartbeats ride along.
 	c.lastPushAt = c.now()
 	c.keep.lastPush = c.lastPushAt

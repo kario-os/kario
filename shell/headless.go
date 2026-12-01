@@ -2727,6 +2727,8 @@ func (r *Runner) step(cmd, arg string) error {
 		return errors.New("the phone did not restart")
 	case "theft-server", "theft-bound", "theft-code", "theft-remove", "theft-bind-other", "device-id", "state-file", "device-wipe":
 		return r.theftStep(cmd, arg)
+	case "shell-stopped":
+		return r.shellStoppedStep(strings.TrimSpace(arg))
 	case "freeze-after":
 		ms, _ := strconv.Atoi(arg)
 		r.C.SetFreezeAfter(time.Duration(ms) * time.Millisecond)

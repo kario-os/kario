@@ -58,6 +58,12 @@ RestartMaxDelaySec=5
 # (40-testing.md §6).
 WatchdogSec=60s
 TimeoutAbortSec=10s
+# A stop systemd takes for a failure (the watchdog's, a crash) is kept in
+# the crash store, where the next Shell finds it and says once that it
+# restarted; a clean stop keeps nothing. Given up after a second rather
+# than hold up the restart; "-": not kept does not fail the Shell
+# (hal/lastboot, 17-app-sandbox.md §5.2).
+ExecStopPost=-/usr/bin/phone-lastboot shell-stopped
 Environment=HOME=/root
 Environment=PHONE_CHAT_SERVER=http://127.0.0.1:8791
 Environment=PHONE_STORE_SERVER=http://127.0.0.1:8793

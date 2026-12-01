@@ -66,7 +66,7 @@
 | | `popped` / `lifecycle` | 页面被返回键关掉；前台 / 后台 |
 | | `res` | 能力的结果：`req`、`ok`、`data` 或 `err`；带文件时有 `fds`（§7） |
 | | `event` / `notif_action` | 系统事件（§5）；用户在通知上的操作 |
-| | `ping` | 系统检查应用有没有卡住：用户操作之后发出，应用要在处理动作的同一个循环里回 `pong`（Go SDK 自动回）。前台应用 5 秒没回，系统弹框「没有响应」，用户可以等待或关闭它；应用的进程等 CPU 的时间不算（最多不算 10 秒，[17](17-app-sandbox.md) §5.2）。Shell 自己的循环也被看着：停住 60 秒时 systemd 重启 Shell（`WatchdogSec`，[40](40-testing.md) §6），应用接着跑，由新的 Shell 接过去，都算在后台 |
+| | `ping` | 系统检查应用有没有卡住：用户操作之后发出，应用要在处理动作的同一个循环里回 `pong`（Go SDK 自动回）。前台应用 5 秒没回，系统弹框「没有响应」，用户可以等待或关闭它；应用的进程等 CPU 的时间不算（最多不算 10 秒，[17](17-app-sandbox.md) §5.2）。Shell 自己的循环也被看着：停住 60 秒时 systemd 重启 Shell（`WatchdogSec`，[40](40-testing.md) §6），应用接着跑，由新的 Shell 接过去，都算在后台；新的 Shell 起来后对用户说一次「系统界面刚才没有响应，已经重新启动」（[17](17-app-sandbox.md) §5.2），应用不会收到什么 |
 | | `resync` | 接管这条连接的新 Shell 发出（前一个 Shell 崩溃或重启了，应用进程没动）：应用要把页面栈重新发一遍，先 `reset` 第一页，再逐页 `push`。之前发出、还没收到回复的请求不会再有回复。还没收到过 `start` 的应用（前一个 Shell 读了它的 `hello`，`start` 没发到它就走了）先再发一次 `hello`：新 Shell 在这条连接上还没收到过 `hello`，像启动任何应用那样回 `start`（不带深链接：前一个 Shell 启动它时带的没有交过来）；以前它被当成已经启动，屏幕一直是「正在启动…」。这既不是新消息也不是新字段：以前的 Shell 同样回 `start`，不再发 `hello` 的旧应用照旧。Go SDK 自动处理（它记着页面栈；页面以外的状态可在 `OnResync` 里刷新，`start` 以前不调它），C SDK 由库自己再发 `hello`，再把 `resync` 交给应用；两个 TypeScript 运行时和 Go SDK 一样，`start` 以前不调 `resync` 的处理函数。开发机上测过（`shell` 的 `TestStartLostInARestart`、`TestAdoptedAnswersWithItsPages`，`sdk` 和 `jsrt` 的 `TestResyncBeforeStart`，`jsrt` 的 `TestNodeResyncBeforeStart`，`sdk/c` 的 `test_phoneui.c`），**未上真机** |
 
 最小的例子（Python，不用 SDK）：

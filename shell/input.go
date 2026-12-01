@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"sync/atomic"
 	"time"
 )
 
@@ -170,11 +171,18 @@ func decisionOverlay(o overlay) bool {
 	return false
 }
 
+// overlaySerials numbers the overlays as they come up (Core.overlaySerial).
+var overlaySerials atomic.Uint64
+
 func (c *Core) overlayUp(o overlay) {
 	if c.overlayShown == nil {
 		c.overlayShown = map[overlay]time.Time{}
 	}
+	if c.overlaySerial == nil {
+		c.overlaySerial = map[overlay]uint64{}
+	}
 	c.overlayShown[o] = time.Now()
+	c.overlaySerial[o] = overlaySerials.Add(1)
 	c.late.overlay = time.Now()
 }
 

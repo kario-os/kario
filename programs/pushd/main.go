@@ -15,7 +15,7 @@
 // RPC on pushd.sock (mode 0600, the shell only):
 //
 //	register {app} -> {token}    token for an app server to address this app here
-//	unregister {app}             the app was uninstalled: void its token at the gateway
+//	unregister {app}             the app was uninstalled: void its token at the gateway, drop its messages
 //	pending        -> [message]  received but not yet acknowledged
 //	ack {id}                     the shell handled it; the gateway may forget it
 //	state          -> {gateway, device, connected, network, session_network}
@@ -99,6 +99,9 @@ type daemon struct {
 	// not settle it.
 	revokes      []string
 	unregistered map[string]int
+	// gens: each app's install generation as its last revoke since pushd
+	// started answered it (push.Message's Gen).
+	gens map[string]int
 	// revokeMu: one revoke at a time, and none while a token is asked for.
 	revokeMu sync.Mutex
 }
@@ -128,6 +131,15 @@ func (d *daemon) saveRevokes() error {
 // owesRevoke: call with mu held.
 func (d *daemon) owesRevoke(app string) bool { return slices.Contains(d.revokes, app) }
 
+// oldInstall: m is for an install of its app since uninstalled. While a
+// revoke is owed pushd gives the app no token, so every message for it is
+// the old install's; after it, the old install's are those of an earlier
+// generation (on the connection before the gateway took the revoke). Call
+// with mu held.
+func (d *daemon) oldInstall(m push.Message) bool {
+	return d.owesRevoke(m.App) || m.Gen < d.gens[m.App]
+}
+
 // revokeAll sends the gateway the revokes it has not taken.
 func (d *daemon) revokeAll() {
 	d.revokeMu.Lock()
@@ -149,11 +161,18 @@ func (d *daemon) revoke(app string) error {
 	d.mu.Lock()
 	n := d.unregistered[app]
 	d.mu.Unlock()
-	if err := d.postAny("/v1/device/revoke", map[string]string{"device": d.id.Device, "secret": d.id.Secret, "app": app}, nil); err != nil {
+	var out struct {
+		Gen int `json:"gen"`
+	}
+	if err := d.postAny("/v1/device/revoke", map[string]string{"device": d.id.Device, "secret": d.id.Secret, "app": app}, &out); err != nil {
 		return err
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.gens == nil {
+		d.gens = map[string]int{}
+	}
+	d.gens[app] = max(d.gens[app], out.Gen)
 	if d.unregistered[app] != n {
 		return nil
 	}
@@ -443,8 +462,18 @@ func (d *daemon) window(iv time.Duration) {
 	d.hub.Broadcast(map[string]any{"event": svc.PushWindowEvent, "heartbeat_ms": iv.Milliseconds()})
 }
 
+// received hands m to the subscribers, unless it is the old install's of
+// an app uninstalled since (oldInstall): that one is acknowledged, so the
+// gateway does not send it again, and never reaches the Shell, which would
+// hand it to the app installed again under the id.
 func (d *daemon) received(m push.Message) {
 	d.mu.Lock()
+	if d.oldInstall(m) {
+		d.mu.Unlock()
+		log.Printf("push %s dropped: for an uninstalled install of %s", m.ID, m.App)
+		go d.ackGateway(m.ID)
+		return
+	}
 	for _, p := range d.pending {
 		if p.ID == m.ID {
 			d.mu.Unlock()
@@ -454,6 +483,14 @@ func (d *daemon) received(m push.Message) {
 	d.pending = append(d.pending, m)
 	d.mu.Unlock()
 	d.hub.Broadcast(map[string]any{"event": svc.PushEvent, "msg": m})
+}
+
+// ackGateway lets the gateway forget the message. Unacknowledged there
+// means redelivered on reconnect, which the shell deduplicates by id.
+func (d *daemon) ackGateway(id string) {
+	if err := d.postAny("/v1/device/ack", map[string]string{"device": d.id.Device, "secret": d.id.Secret, "id": id}, nil); err != nil {
+		log.Printf("ack %s: %v", id, err)
+	}
 }
 
 // run keeps one connection up. When it fails or drops, the next gateway of
@@ -604,6 +641,8 @@ func (d *daemon) handle(method string, params json.RawMessage) (any, error) {
 		// reinstalled app with the same id. The revoke owed is on the disk
 		// before the answer: with the gateway away or pushd restarted it is
 		// sent at the next connection, and before the app's next token.
+		// Its messages not yet handled are the old install's: acknowledged
+		// and dropped, as those arriving until the revoke is taken.
 		if p.App == "" {
 			return map[string]bool{"ok": true}, nil
 		}
@@ -618,7 +657,22 @@ func (d *daemon) handle(method string, params json.RawMessage) (any, error) {
 			d.revokes = append(d.revokes, p.App)
 			err = d.saveRevokes()
 		}
+		var old []string
+		d.pending = slices.DeleteFunc(d.pending, func(m push.Message) bool {
+			if m.App == p.App {
+				old = append(old, m.ID)
+			}
+			return m.App == p.App
+		})
 		d.mu.Unlock()
+		if len(old) > 0 {
+			log.Printf("unregister %s: %d pending messages dropped", p.App, len(old))
+			go func() {
+				for _, id := range old {
+					d.ackGateway(id)
+				}
+			}()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -658,13 +712,7 @@ func (d *daemon) handle(method string, params json.RawMessage) (any, error) {
 			}
 		}
 		d.mu.Unlock()
-		// Unacknowledged at the gateway means redelivered on reconnect,
-		// which the shell deduplicates by id.
-		go func() {
-			if err := d.postAny("/v1/device/ack", map[string]string{"device": d.id.Device, "secret": d.id.Secret, "id": p.ID}, nil); err != nil {
-				log.Printf("ack %s: %v", p.ID, err)
-			}
-		}()
+		go d.ackGateway(p.ID)
 		return map[string]bool{"ok": true}, nil
 	case svc.PushNetChanged:
 		var n netLink

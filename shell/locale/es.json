@@ -1228,5 +1228,7 @@
   "Some files were repaired": "Se repararon algunos archivos",
   "The phone switched off unexpectedly; its storage was checked and repaired as it started again.": "El teléfono se apagó de forma inesperada; al volver a arrancar se comprobó y reparó su almacenamiento.",
   "The phone's storage has errors": "El almacenamiento del teléfono tiene errores",
-  "The phone switched off unexpectedly, and the check as it started again could not repair its storage. Back up what matters to you.": "El teléfono se apagó de forma inesperada y la comprobación al volver a arrancar no pudo reparar su almacenamiento. Haz una copia de lo que te importa."
+  "The phone switched off unexpectedly, and the check as it started again could not repair its storage. Back up what matters to you.": "El teléfono se apagó de forma inesperada y la comprobación al volver a arrancar no pudo reparar su almacenamiento. Haz una copia de lo que te importa.",
+  "The system stopped responding and has been restarted": "El sistema dejó de responder y se ha reiniciado",
+  "The system quit unexpectedly and has been restarted": "El sistema se cerró inesperadamente y se ha reiniciado"
 }

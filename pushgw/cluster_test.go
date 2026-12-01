@@ -256,6 +256,48 @@ func TestClusterRevokeBeatsALateSend(t *testing.T) {
 	}
 }
 
+// The app server pushes the new install's token to b before a's revoke
+// reached b: b must not answer 410 Gone (the server would delete a good
+// token). A token is signed for the app's current install only, so it
+// proves the revoke behind it: b takes the push, voids the old token and
+// drops the old install's message it held. Before, b answered 410 and kept
+// delivering the old install's messages until the revoke reached it.
+func TestClusterNewTokenBeforeTheRevoke(t *testing.T) {
+	dir := t.TempDir()
+	hold := &heldOps{release: make(chan struct{}), posted: make(chan struct{}, 16)}
+	a := startWith(t, &http.Client{Timeout: 5 * time.Second, Transport: hold}, dir, "a", "b")
+	b := start(t, dir, "b", "a")
+	t.Cleanup(func() { close(hold.release) })
+	dev := map[string]string{"device": "dev-1", "secret": "0123456789abcdef", "app": "com.example.chat"}
+	var old, tok struct{ Token string }
+	post(t, b.srv.URL+"/v1/device/token", dev, &old)
+	eventually(t, "a learns the device", func() bool { return queued(a.g, "dev-1") == 0 })
+	if code := post(t, b.srv.URL+"/v1/push", push.Send{Token: old.Token, Title: "for the old install"}, nil); code != http.StatusOK {
+		t.Fatalf("push at b: %d", code)
+	}
+	if code := post(t, a.srv.URL+"/v1/device/revoke", dev, nil); code != http.StatusOK {
+		t.Fatalf("revoke at a: %d", code)
+	}
+	post(t, a.srv.URL+"/v1/device/token", dev, &tok)
+	var sent struct{ ID string }
+	if code := post(t, b.srv.URL+"/v1/push", push.Send{Token: tok.Token, Title: "for the new install"}, &sent); code != http.StatusOK {
+		t.Fatalf("the new install's token at b, the revoke not there yet: %d", code)
+	}
+	if code := post(t, b.srv.URL+"/v1/push", push.Send{Token: old.Token, Title: "x"}, nil); code != http.StatusGone {
+		t.Fatalf("the old token at b after the new one: %d, want 410", code)
+	}
+	msgs := connectAt(t, b.srv.URL, "dev-1")
+	select {
+	case m := <-msgs:
+		if m.ID != sent.ID || m.Gen != 1 {
+			t.Fatalf("delivered %+v, want the new install's", m)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the new install's push never arrived")
+	}
+	eventually(t, "a gets the new install's push", func() bool { return queuedFor(a.g, "dev-1", "com.example.chat") == 1 })
+}
+
 // A message on the connection keeps the NAT mapping alive as a ping would:
 // the next ping comes a full interval after it, so the radio wakes once.
 func TestTrafficDefersPing(t *testing.T) {

@@ -1228,5 +1228,7 @@
   "Some files were repaired": "有些檔案修復過了",
   "The phone switched off unexpectedly; its storage was checked and repaired as it started again.": "手機意外關機了，再開機時檢查並修復了儲存空間。",
   "The phone's storage has errors": "手機的儲存空間有錯誤",
-  "The phone switched off unexpectedly, and the check as it started again could not repair its storage. Back up what matters to you.": "手機意外關機了，再開機時的檢查沒能修好儲存空間。請備份重要的內容。"
+  "The phone switched off unexpectedly, and the check as it started again could not repair its storage. Back up what matters to you.": "手機意外關機了，再開機時的檢查沒能修好儲存空間。請備份重要的內容。",
+  "The system stopped responding and has been restarted": "系統介面剛才沒有回應，已經重新啟動",
+  "The system quit unexpectedly and has been restarted": "系統介面剛才意外結束，已經重新啟動"
 }

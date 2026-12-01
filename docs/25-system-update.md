@@ -53,7 +53,7 @@
 
 ### 1.2 好的槽验证不过的时候：另一个槽，一次
 
-> 状态：宿主机测试 ✓（`tools/slots_test.py` 的 `Fallback` 跑的是 `slot-init` 自己的那一段，只把打开槽换成替身；`ota/bootstate` 的 `TestReadFallback`；`shell` 的 `TestFallbackTold`）；`Fallback` 的五个里四个在改之前的代码上失败（第五个是试用的新槽退回好的槽，以前就是这样）。QEMU ✓（2026-11-30，构建机的 bt-work）：`make yocto-ota-test` 加了一次开机（§3），两份状态和 A 的哈希树都坏了，dm-verity 报 A 的元数据块坏了、挂不上，从 B 起来，B 健康、两份状态完整，Shell 说了从备份启动；整个测试（23 次开机）通过。**未上真机**；一加 6T 这类 bootloader 管槽的板子不走这一条（下面最后一条）。
+> 状态：宿主机测试 ✓（`tools/slots_test.py` 的 `Fallback` 跑的是 `slot-init` 自己的那一段，只把打开槽换成替身；`ota/bootstate` 的 `TestReadFallback`；`shell` 的 `TestFallbackTold`）；`Fallback` 的五个里四个在改之前的代码上失败（第五个是试用的新槽退回好的槽，以前就是这样）。QEMU ✓（2026-11-30，构建机的 bt-work）：`make yocto-ota-test` 加了一次开机（§3），两份状态和 A 的哈希树都坏了，dm-verity 报 A 的元数据块坏了、挂不上，从 B 起来，B 健康、两份状态完整，Shell 说了从备份启动；整个测试（23 次开机）通过。**未上真机**；一加 6T 这类 bootloader 管槽的板子走的是另一条（下面最后一条）。
 
 以前选出的槽验证不过时，只有它是试用的新槽才退回好的槽；选出的就是好的槽，或者启动状态两份都坏了（`slot`、`good` 都成了已知启动过的槽，§1.1），就直接进救援模式，另一个槽上有好的系统也不试。现在（`slot-init` 的 `open_other`，`slot-choose` 的 `ever_good`、`fell_back`）：
 
@@ -61,7 +61,7 @@
 - **记下来**：另一个槽打开了，`fell_back` 先删掉验证不过的那个槽的记录，再写 `fallback`（三行：`from=<槽>`、`to=<槽>`、`boot=<这次开机的 boot_id>`；只解析、从不执行），最后把启动状态（两份）写成另一个槽：`slot`、`good`、`booted` 都是它，`tries=0`。写状态之前断电：下次开机照样先试原来的槽、再退回来，记录重写一次。记录写不下也照样起来。
 - **不来回**：退回去的槽成了好的槽，验证不过的那个没了记录；以后退回去的槽也验证不过，就不再试原来的那个，进救援模式（§3.1），直到一次更新重写了它、又被标记为好。一次开机里每个槽至多打开一次。另一个槽也验证不过，或者从没好过：和以前一样进救援模式，状态不改。
 - **告诉用户**：Shell 启动时读 `fallback`（`ota/bootstate` 的 `ReadFallback`），记录的 `boot` 是这次开机时，以「设置」的名义通知「系统是从备份启动的」，正文「手机平时启动的那份系统没有通过校验，下次系统更新会替换它。」，打开是「设置 › 我的设备 › 系统更新」；日志里写 `system update: started from the backup copy: slot a failed verification, slot b started instead`。说过的那次开机记在 `<状态目录>/shell/slot-fallback-told`：同一次开机里 Shell 重启不再说，以后的开机也不说（`fallback` 留着，是上一次退回的记录）。这次开机里 Shell 没起来，就没人说了。
-- **bootloader 管槽的板子**（一加 6T）不走这一条：initramfs 换不了槽（换槽要换启动镜像），照旧 10 秒后重启，靠 ABL 自己的次数（[43](43-phone-partitions.md) §3.3）。照读过的 ABL 源码，标过成功的槽 ABL 不数次数，所以好的槽验证不过时多半是一直重启、不换槽；试用的新槽才会数完 7 次换回去（**未核实**，**未上真机**，手机上的步骤在 [39](39-oneplus-6t.md) §15.4 第 4 步）。换回去以后 Shell 也不说（`fallback` 只有 `slot-init` 在状态分区管槽时写，**未实现**）。
+- **bootloader 管槽的板子**（一加 6T）走另一条：initramfs 换不了槽（换槽要换启动镜像），只能 10 秒后重启，由 ABL 选下一个槽（[43](43-phone-partitions.md) §3.3）。照读过的 ABL 源码，标过成功的槽 ABL 不数次数，好的槽验证不过就会一直重启、不换槽；所以重启之前 `slot-init` 的 `give_up` 先把这个槽交出去：另一个槽也标着成功时，`phone-abslot set-active <另一个>`（和 `fastboot set_active` 一样：活动、优先级 3、7 次、不算成功，试用到它的健康检查标好），再 `phone-abslot mark-unbootable <这个>`（不可启动，不再算成功），ABL 下次就起另一个，RAUC 也把这个槽看成坏的、下次更新写它。不写、照旧重启的情况：这个槽没标成功（试用的新槽，照旧数完 ABL 的 7 次换回去）；它的根分区内核没找到（不怪这个槽）；`boot_<槽>` 里不是这次的启动镜像（找不到这次描述的 root hash：用 `fastboot boot` 从内存起的镜像，槽里是别的系统，什么都不写）；另一个槽没标成功（无处可去）。宿主机测试 ✓（2026-12-01，`tools/slots_test.py` 的 `AblGivesUp`：跑 `slot-init` 自己重启前的那一段，只把打开槽换成替身，用 kario-bsp 的 `phone-abslot` 改 4096 字节扇区的 GPT 磁盘镜像，再照读过的 ABL 源码模拟选槽；好的槽交出去那一个在改之前的代码上失败，ABL 照旧起原来的槽）；ABL 真的这样做**未核实**，**未上真机**（手机上的步骤在 [39](39-oneplus-6t.md) §15.4 第 4 步）。换过去以后 Shell 不说（`fallback` 只有 `slot-init` 在状态分区管槽时写，**未实现**）。
 
 ## 2. 一次更新的过程
 
@@ -368,6 +368,7 @@
 | RAUC 的后端 | `rauc-boot`（状态分区） | `rauc-abl`：`phone-abslot` 改 GPT 属性，槽的状态照同样的格式写进 `/var/lib/slots/boot` |
 | 新槽的机会 | 3 次 | ABL 的 7 次 |
 | 新槽验不过 | initramfs 当场回到好的槽 | initramfs 重启，ABL 扣次数，用完换槽 |
+| 好的槽验不过 | initramfs 退回另一个好过的槽，一次（§1.2） | initramfs 把它标成不可启动、另一个标着成功的槽设成活动，再重启（§1.2） |
 | 持久区 | 状态分区 | userdata 上的 `/var/lib/slots`（[43](43-phone-partitions.md) §3.4） |
 | 数据 | `data` 分区 | `userdata`，第一次开机由 initramfs 做 ext4 |
 

@@ -780,6 +780,7 @@ func TestDevBugreport(t *testing.T) {
 			`{"t":"2026-11-29T00:00:00Z","ev":"suspend","mono":1000,"boot":1000}`+"\n"+
 			`{"t":"2026-11-29T01:00:00Z","ev":"resume","mono":2000,"boot":3601000,"v":{"bat.pct":89}}`+"\n"), 0o644)
 	keepRestart(t, c.cfg.StateDir)
+	shellStopped(t, c.cfg.StateDir, "b2", "watchdog", time.Now())
 	_ = c.onLoop(func() error {
 		c.loadCrashes()
 		c.crashes = append(c.crashes, CrashRecord{Time: time.Now(), App: "com.example.chat", Reason: "SIGSEGV", Log: []string{"the user wrote a secret"}})
@@ -806,7 +807,7 @@ func TestDevBugreport(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"README.txt", "about.json", "sku.json", "apps.txt", "crashes.json", "reports.json", "shell.log", "renderer.log", "dmesg.txt", "rauc.txt", "services/mediad.log",
-		"power/power.jsonl", "power/report.txt", "restarts/boot.json", "restarts/b1/dmesg-ramoops-0", "restarts/b1/restart.json"} {
+		"power/power.jsonl", "power/report.txt", "restarts/boot.json", "restarts/shell.json", "restarts/b1/dmesg-ramoops-0", "restarts/b1/restart.json"} {
 		if _, ok := files[name]; !ok {
 			t.Errorf("no %s in %v", name, slices.Sorted(maps.Keys(files)))
 		}
@@ -814,8 +815,9 @@ func TestDevBugreport(t *testing.T) {
 	if !strings.Contains(files["power/report.txt"], "Suspends: 1 ") || !strings.Contains(files["power/report.txt"], "90 % to 89 %") {
 		t.Errorf("power/report.txt:\n%s", files["power/report.txt"])
 	}
-	if !strings.Contains(files["restarts/boot.json"], `"reason": "panic"`) || !strings.Contains(files["restarts/b1/dmesg-ramoops-0"], "sysrq triggered crash") {
-		t.Errorf("restarts: %q %q", files["restarts/boot.json"], files["restarts/b1/dmesg-ramoops-0"])
+	if !strings.Contains(files["restarts/boot.json"], `"reason": "panic"`) || !strings.Contains(files["restarts/b1/dmesg-ramoops-0"], "sysrq triggered crash") ||
+		!strings.Contains(files["restarts/shell.json"], `"result": "watchdog"`) {
+		t.Errorf("restarts: %q %q %q", files["restarts/boot.json"], files["restarts/b1/dmesg-ramoops-0"], files["restarts/shell.json"])
 	}
 	if !strings.Contains(files["apps.txt"], "com.test.sys\t-\tsystem") || !strings.Contains(files["crashes.json"], "SIGSEGV") ||
 		!strings.Contains(files["reports.json"], "the loop has not turned") ||

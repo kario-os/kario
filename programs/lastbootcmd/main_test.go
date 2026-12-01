@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/kario-os/kario/hal/lastboot"
 )
@@ -77,5 +79,83 @@ func TestBootShutdownShow(t *testing.T) {
 	}
 	if out := cmd(0, "show"); !strings.Contains(out, "last restart: watchdog (reset by i6300ESB timer) (boot b4,") {
 		t.Fatalf("show: %s", out)
+	}
+}
+
+// phone-display.service's ExecStopPost: systemd's watchdog aborted the
+// Shell, the stop is kept; a stop systemd asked for is not.
+func TestShellStopped(t *testing.T) {
+	d := t.TempDir()
+	p := lastboot.Paths{State: filepath.Join(d, "state"), BootID: filepath.Join(d, "boot_id")}
+	if err := os.WriteFile(p.BootID, []byte("b1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := func(want int, args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if got := run(args, &out, p); got != want {
+			t.Fatalf("phone-lastboot %v: exit %d, want %d\n%s", args, got, want, out.String())
+		}
+		return out.String()
+	}
+	t.Setenv("SERVICE_RESULT", "success")
+	t.Setenv("EXIT_CODE", "killed")
+	t.Setenv("EXIT_STATUS", "TERM")
+	if out := cmd(0, "shell-stopped"); out != "" {
+		t.Fatalf("a clean stop: %q", out)
+	}
+	if _, err := os.Stat(filepath.Join(p.State, lastboot.Dir, lastboot.ShellFile)); err == nil {
+		t.Fatal("a clean stop kept")
+	}
+	t.Setenv("SERVICE_RESULT", "watchdog")
+	t.Setenv("EXIT_STATUS", "ABRT")
+	if out := cmd(0, "shell-stopped"); !strings.Contains(out, "the Shell stopped: watchdog (killed ABRT), kept in "+filepath.Join(p.State, "crashes", "shell.json")) {
+		t.Fatalf("the watchdog's stop: %q", out)
+	}
+	s, ok := lastboot.LastShellStop(p.State, "b1")
+	if !ok || s.Result != "watchdog" || s.Code != "killed" || s.Status != "ABRT" || time.Since(s.Time) > time.Minute {
+		t.Fatalf("kept %+v %v", s, ok)
+	}
+}
+
+// A store that does not answer (a FIFO nobody writes stands for it) does
+// not hold up the Shell's restart past shellStopWait.
+func TestShellStoppedDoesNotWait(t *testing.T) {
+	d := t.TempDir()
+	p := lastboot.Paths{State: filepath.Join(d, "state"), BootID: filepath.Join(d, "boot_id")}
+	if err := os.WriteFile(p.BootID, []byte("b1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(p.State, lastboot.Dir, lastboot.ShellFile)
+	if err := os.MkdirAll(filepath.Dir(fifo), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() {
+		if f, err := os.OpenFile(fifo, os.O_WRONLY, 0); err == nil {
+			f.Close()
+		}
+		// The write run gave up on goes on once the FIFO answers; its
+		// rename must be done before TempDir's cleanup removes the tree.
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+			if fi, err := os.Lstat(fifo); err == nil && fi.Mode().IsRegular() {
+				return
+			}
+		}
+		t.Error("the write shell-stopped gave up on did not end")
+	})
+	old := shellStopWait
+	shellStopWait = 200 * time.Millisecond
+	t.Cleanup(func() { shellStopWait = old })
+	t.Setenv("SERVICE_RESULT", "watchdog")
+	var out bytes.Buffer
+	start := time.Now()
+	if got := run([]string{"shell-stopped"}, &out, p); got != 1 || !strings.Contains(out.String(), "not kept within 200ms") {
+		t.Fatalf("exit %d: %s", got, out.String())
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("took %s", took)
 	}
 }

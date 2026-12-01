@@ -415,6 +415,10 @@ type Core struct {
 	// (a script under emulation).
 	overlayShown map[overlay]time.Time
 	holdScale    int
+	// overlaySerial tells each overlay up from any other, as its address
+	// does not: an overlay gone may leave its address to the next
+	// (readOverlay).
+	overlaySerial map[overlay]uint64
 	// late: pages pushed only once a capability answered (late.go).
 	late lateLog
 	// fnMode, shiftMode: the renderer's Fn and Shift keys are tapped
@@ -602,6 +606,9 @@ type Core struct {
 	saver saverState
 	// thermal: the phone's thermal level (thermal.go).
 	thermal thermalShell
+	// restartNote: what the Shell says once it is up after systemd
+	// restarted it, "" for nothing (restartnote.go).
+	restartNote string
 }
 
 type banner struct {
@@ -694,6 +701,7 @@ func New(cfg Config) (*Core, error) {
 	c.startDisplay()
 	c.setupScreen(cfg.SKU)
 	c.startLock()
+	c.readShellRestart()
 	c.startTheft()
 	c.startUSB()
 	c.startDevLink()
@@ -1595,6 +1603,7 @@ func (c *Core) expire(waited time.Duration) {
 	c.fireScheduled()
 	c.checkScreen()
 	c.lockTick()
+	c.tellShellRestart()
 	c.checkUSB()
 	c.sampleSpeed()
 	c.dataTick()
@@ -2320,6 +2329,7 @@ func (c *Core) popOverlay(o overlay) {
 			c.log.Printf("overlay - %T", o)
 			c.overlays = append(c.overlays[:i], c.overlays[i+1:]...)
 			delete(c.overlayShown, o)
+			delete(c.overlaySerial, o)
 			if c.usb.prompt != nil && o == overlay(c.usb.prompt) {
 				c.usb.prompt = nil
 			}
