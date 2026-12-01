@@ -1,0 +1,98 @@
+// phone-lastboot tells how the boot before this one ended and keeps what
+// the kernel's pstore saved of it in the Shell's crash store
+// (hal/lastboot): phone-lastboot.service runs boot early at every boot and
+// shutdown when the system stops.
+//
+//	phone-lastboot boot       the boot before's reason, its pstore files kept
+//	                          in <state>/crashes/<its boot id>/, pstore emptied
+//	phone-lastboot shutdown   this boot ended as it should
+//	phone-lastboot show       the record and the boots whose files are kept
+package lastbootcmd
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/kario-os/kario/hal/lastboot"
+)
+
+// Main is the program: kario-system runs it by the name it was called by.
+func Main() {
+	os.Exit(run(os.Args[1:], os.Stdout, lastboot.System()))
+}
+
+func run(args []string, out io.Writer, p lastboot.Paths) int {
+	say := func(f string, a ...any) { fmt.Fprintf(out, "phone-lastboot: "+f+"\n", a...) }
+	if len(args) == 0 || (args[0] != "boot" && args[0] != "shutdown" && args[0] != "show") {
+		say("boot | shutdown | show")
+		return 2
+	}
+	cmd := args[0]
+	fs := flag.NewFlagSet("phone-lastboot "+cmd, flag.ContinueOnError)
+	fs.SetOutput(out)
+	fs.StringVar(&p.State, "state-dir", p.State, "the Shell's state directory, where its crash store is")
+	fs.StringVar(&p.Pstore, "pstore", p.Pstore, "pstore's file system")
+	if err := fs.Parse(args[1:]); err != nil || fs.NArg() > 0 {
+		return 2
+	}
+	switch cmd {
+	case "boot":
+		r, err := lastboot.Collect(p, time.Now(), say)
+		if err != nil {
+			say("%v", err)
+			return 1
+		}
+		say("the boot before (%s) ended: %s%s", orUnknown(r.Last.Boot), r.Last.Reason, summary(r.Last))
+		if r.Last.Dir != "" {
+			say("pstore's %s kept in %s", strings.Join(r.Last.Files, ", "), filepath.Join(p.State, lastboot.Dir, r.Last.Dir))
+		}
+	case "shutdown":
+		if err := lastboot.MarkClean(p); err != nil {
+			say("%v", err)
+			return 1
+		}
+		say("this boot ended as it should")
+	case "show":
+		r, ok := lastboot.Read(p.State)
+		if !ok {
+			say("no record in %s", filepath.Join(p.State, lastboot.Dir))
+			return 1
+		}
+		fmt.Fprintf(out, "this boot: %s, shut down: %v\n", r.Boot, r.Clean)
+		fmt.Fprintf(out, "last restart: %s%s (boot %s, read %s)\n", r.Last.Reason, summary(r.Last), orUnknown(r.Last.Boot), r.Last.Found.Format(time.RFC3339))
+		for _, d := range lastboot.Kept(p.State) {
+			names, _ := filepath.Glob(filepath.Join(p.State, lastboot.Dir, d, "*"))
+			for i := range names {
+				names[i] = filepath.Base(names[i])
+			}
+			fmt.Fprintf(out, "kept: %s: %s\n", filepath.Join(p.State, lastboot.Dir, d), strings.Join(names, " "))
+		}
+	}
+	return 0
+}
+
+func summary(r lastboot.Restart) string {
+	var s []string
+	if r.Summary != "" {
+		s = append(s, r.Summary)
+	}
+	if r.Watchdog != "" {
+		s = append(s, "reset by "+r.Watchdog)
+	}
+	if len(s) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(s, "; ") + ")"
+}
+
+func orUnknown(boot string) string {
+	if boot == "" {
+		return "no record"
+	}
+	return boot
+}
