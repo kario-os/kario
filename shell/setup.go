@@ -1,0 +1,515 @@
+package shell
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kario-os/kario/i18n"
+	"github.com/kario-os/kario/ime"
+	"github.com/kario-os/kario/statefile"
+	"github.com/kario-os/kario/ui"
+)
+
+// The setup wizard (19-core-apps.md §1.7): the first boot from a new data
+// partition (a fresh flash, a factory reset) shows it in front of standby
+// where the product's profile asks for it ("setup": true) and the Shell is
+// not running a script. Its steps go one after another; each is skipped
+// with the right softkey, Back goes to the step before, the end key does
+// not leave it. What a step changes is the setting itself, in force at
+// once. setup.json keeps the step on the screen, so a restart comes back
+// to it, until the last step or "Skip the rest" ends the wizard. A phone
+// in use before the wizard came (an update) has its settings.json and
+// never sees it.
+
+const (
+	setupLanguage = "language"
+	setupTime     = "time"
+	setupWifi     = "wifi"
+	setupSIM      = "sim"
+	setupAccount  = "account"
+	setupPrivacy  = "privacy"
+	setupKeys     = "keys"
+)
+
+var setupSteps = []string{setupLanguage, setupTime, setupWifi, setupSIM, setupAccount, setupPrivacy, setupKeys}
+
+// setupPrefix begins the wizard's screens' IDs: "sys.setup:<step>".
+const setupPrefix = "sys.setup:"
+
+// How a step ended, in setupFile.Steps.
+const (
+	setupDone    = "done"
+	setupSkipped = "skipped"
+)
+
+// setupFile is <state>/shell/setup.json.
+type setupFile struct {
+	// Step is the step on the screen while the wizard runs.
+	Step string `json:"step,omitempty"`
+	// Steps: how each step left ended (setupDone, setupSkipped).
+	Steps map[string]string `json:"steps,omitempty"`
+	// Done: the wizard ended, or never ran on this phone.
+	Done bool `json:"done"`
+	// At: when it ended (Unix milliseconds).
+	At int64 `json:"at,omitempty"`
+}
+
+type setupState struct {
+	file setupFile
+	// on: the wizard is in front of standby.
+	on bool
+	// wifi: the Wi-Fi network the phone is on, "" none; read off the loop
+	// (setupWifiRead), not on every redraw: iwd answers over D-Bus.
+	wifi string
+}
+
+func (c *Core) setupPath() string { return filepath.Join(c.cfg.StateDir, "shell", "setup.json") }
+
+func (c *Core) saveSetup() {
+	raw, _ := json.MarshalIndent(c.setup.file, "", "  ")
+	if err := statefile.Write(c.setupPath(), raw, 0o600); err != nil {
+		c.log.Printf("setup: %v", err)
+	}
+}
+
+// loadSetup comes back to the step the wizard stood at, or starts it on a
+// new data partition (fresh: there was no settings.json).
+func (c *Core) loadSetup(fresh bool) {
+	ok, _ := readState(c.log.Printf, c.setupPath(), &c.setup.file)
+	switch {
+	case ok && c.setup.file.Done:
+		return
+	case ok:
+		c.log.Printf("setup: back at the step %q", c.setup.file.Step)
+		c.setupShow()
+		return
+	case !c.cfg.Setup || c.profile == nil || !c.profile.Setup:
+		return
+	case !fresh:
+		c.setup.file = setupFile{Done: true}
+		c.saveSetup()
+		return
+	}
+	c.setupBegin()
+}
+
+// setupBegin starts the wizard at its first step, with the defaults a
+// new phone starts from.
+func (c *Core) setupBegin() {
+	c.setup.file = setupFile{Step: setupSteps[0], Steps: map[string]string{}}
+	c.saveSetup()
+	c.setupDefaults()
+	c.log.Printf("setup: begun")
+	c.setupShow()
+}
+
+// setupDefaults are the settings a new phone starts with where they save
+// power: location off until the user turns it on (the privacy step asks),
+// the backlight following a light sensor where the board has one.
+func (c *Core) setupDefaults() {
+	_, _ = c.locationSetting(ui.SettingArgs{Key: ui.SettingLocation, Value: 0})
+	if !c.screen.alsSim {
+		c.settings.AutoBrightness = true
+		c.resetAutoLevel()
+		c.applyBrightness()
+	}
+	c.saveSettings()
+}
+
+// setupApplies: the step has something to do on this phone.
+func (c *Core) setupApplies(step string) bool {
+	switch step {
+	case setupWifi:
+		return c.wifi != nil
+	case setupSIM:
+		return c.tel != nil || c.cfg.SKU.Modem != ""
+	case setupAccount:
+		return c.cfg.AccountURL != ""
+	}
+	return true
+}
+
+// setupOrder is the steps that apply, in order.
+func (c *Core) setupOrder() []string {
+	var out []string
+	for _, s := range setupSteps {
+		if c.setupApplies(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// setupStep is the step to show: the one saved, or the next that applies.
+func (c *Core) setupStep() string {
+	order := c.setupOrder()
+	at := indexOf(setupSteps, c.setup.file.Step)
+	for _, s := range order {
+		if indexOf(setupSteps, s) >= at {
+			return s
+		}
+	}
+	return order[len(order)-1]
+}
+
+func indexOf(list []string, s string) int {
+	for i, x := range list {
+		if x == s {
+			return i
+		}
+	}
+	return -1
+}
+
+// setupShow puts the wizard's step in front of standby.
+func (c *Core) setupShow() {
+	c.setup.on = true
+	c.setForeground(nil)
+	c.sys.stack = []*View{c.sys.stack[0], newView(c.wizardScreen())}
+	c.setupWifiRead()
+}
+
+// setupReturn shows the wizard again where something left standby in
+// front of it (the end key, an app's last Back); false while it is not on.
+func (c *Core) setupReturn() bool {
+	if !c.setup.on {
+		return false
+	}
+	c.setupShow()
+	return true
+}
+
+// setupGo moves to the step after (+1) or before (-1) the one shown,
+// recording how the one shown ended; past the last, the wizard ends.
+func (c *Core) setupGo(dir int, how string) {
+	order := c.setupOrder()
+	cur := c.setupStep()
+	if how != "" {
+		if c.setup.file.Steps == nil {
+			c.setup.file.Steps = map[string]string{}
+		}
+		c.setup.file.Steps[cur] = how
+	}
+	i := indexOf(order, cur) + dir
+	switch {
+	case i < 0:
+		return
+	case i >= len(order):
+		c.setupFinish()
+		return
+	}
+	c.setup.file.Step = order[i]
+	c.saveSetup()
+	c.log.Printf("setup: step %q", order[i])
+	c.setupShow()
+}
+
+// setupFinish ends the wizard and goes to standby.
+func (c *Core) setupFinish() {
+	c.setup.file.Done, c.setup.file.Step, c.setup.file.At = true, "", time.Now().UnixMilli()
+	c.saveSetup()
+	c.setup.on = false
+	c.log.Printf("setup: finished (%d steps done or skipped)", len(c.setup.file.Steps))
+	c.GoHome()
+	c.showToast(tr.T("The phone is ready"))
+}
+
+// setupNetChanged reads the Wi-Fi network again for the Wi-Fi step.
+func (c *Core) setupNetChanged() { c.setupWifiRead() }
+
+func (c *Core) setupWifiRead() {
+	w := c.wifi
+	if !c.setup.on || w == nil || c.setupStep() != setupWifi {
+		return
+	}
+	go func() {
+		l, err := w.link()
+		if err != nil {
+			return
+		}
+		c.Post(func() {
+			if c.setup.wifi == l.ssid {
+				return
+			}
+			joined := c.setup.wifi == ""
+			c.setup.wifi = l.ssid
+			c.refreshSystemTop()
+			if top := c.sys.top(); joined && c.fg == nil && top != nil && top.S.ID == setupPrefix+setupWifi {
+				top.focus, top.focusIdx, top.ensure = "setup-next", top.indexOf("setup-next"), true
+			}
+		})
+	}()
+}
+
+// wizardScreen is the wizard's screen for the step shown.
+func (c *Core) wizardScreen() ui.Screen {
+	step := c.setupStep()
+	order := c.setupOrder()
+	s := ui.Screen{ID: setupPrefix + step, Right: "setup_skip", Actions: []ui.Action{
+		{ID: "setup_skip", Label: tr.T("Skip")},
+		{ID: "setup_rest", Label: tr.T("Skip the rest of setup"), Group: ui.GroupDanger,
+			Confirm: tr.T("Skip the rest of setup?\nEach of its choices is in Settings.")},
+		{ID: "setup_call", Label: tr.T("Emergency call")},
+	}}
+	s.Body = []ui.Node{{Kind: ui.KindText, Style: ui.StyleDim, Text: tr.T("Setup · step %d of %d", indexOf(order, step)+1, len(order))}}
+	text := func(style, t string) { s.Body = append(s.Body, ui.Node{Kind: ui.KindText, Style: style, Text: t}) }
+	item := func(id, title, sub string) *ui.Node {
+		s.Body = append(s.Body, ui.Node{Kind: ui.KindItem, ID: id, Title: title, Subtitle: sub,
+			Actions: []ui.Action{{ID: ui.ActionOpen, Label: tr.T("Open"), Primary: true}}})
+		return &s.Body[len(s.Body)-1]
+	}
+	toggle := func(id, title, sub string, on bool) {
+		n := item(id, title, sub)
+		n.Role, n.Checked, n.Trailing = ui.RoleSwitch, on, setupOnOff(on)
+		n.Actions[0].Label = tr.T("Switch")
+	}
+	next := func() { item("setup-next", tr.T("Continue"), "") }
+	switch step {
+	case setupLanguage:
+		s.Title = tr.T("Language")
+		chosen := i18n.Canonical(c.settings.Language)
+		auto := item("lang:0", tr.T("Automatic"), i18n.Name(c.autoLanguage()))
+		auto.Role, auto.Checked = ui.RoleRadio, chosen == ""
+		s.Focus = "lang:0"
+		for i, l := range i18n.Languages() {
+			n := item("lang:"+strconv.Itoa(i+1), l.Name, "")
+			n.Role, n.Checked = ui.RoleRadio, chosen == l.ID
+			if n.Checked {
+				s.Focus = n.ID
+			}
+		}
+	case setupTime:
+		s.Title = tr.T("Date and time")
+		now := c.shownNow()
+		text(ui.StyleBig, c.clockText(now))
+		text("", dateText(now)+" · "+zoneCity(c.zoneName(), c.locale.lang))
+		sub := tr.T("Set from the network")
+		switch {
+		case c.settings.ManualTime:
+			sub = tr.T("Off: set the clock in Settings")
+		case c.locale.timeSync != "" && !ntpSynced():
+			sub = tr.T("Set from the network once the phone is online")
+		}
+		toggle("time-auto", tr.T("Set the time automatically"), sub, !c.settings.ManualTime)
+		zone, from := c.zoneInForce()
+		zsub := zoneCity(zone.String(), c.locale.lang)
+		if c.settings.Zone == "" {
+			how := tr.T("automatic, from the region")
+			if from == "network" {
+				how = tr.T("automatic, from the network")
+			}
+			zsub = tr.T("%s (%s)", zsub, how)
+		}
+		item("time-zone", tr.T("Time zone"), zsub)
+		toggle("time-24", tr.T("24-hour clock"), "", !c.settings.Clock12)
+		next()
+	case setupWifi:
+		s.Title = tr.T("Wi-Fi")
+		text("", tr.T("Wi-Fi sets the clock, brings system updates and saves mobile data."))
+		if c.setup.wifi != "" {
+			text(ui.StyleAccent, tr.T("Connected to %s", c.setup.wifi))
+		} else {
+			text(ui.StyleDim, tr.T("Not connected"))
+		}
+		item("wifi-pick", tr.T("Choose a Wi-Fi network"), "")
+		next()
+		if c.setup.wifi != "" {
+			s.Focus = "setup-next"
+		}
+	case setupSIM:
+		s.Title = tr.T("SIM card")
+		sim := ""
+		if c.tel != nil {
+			sim = c.tel.Sim
+		}
+		switch sim {
+		case "":
+			text(ui.StyleDim, tr.T("Looking for the SIM card…"))
+		case "absent":
+			text("", tr.T("No SIM card: calls, messages and mobile data need one. You can put it in later."))
+		case "pin", "puk", "locked":
+			text(ui.StyleWarn, tr.T("The SIM card is locked"))
+			item("sim-pin", tr.T("Enter the SIM PIN"), "")
+			s.Focus = "sim-pin"
+		case "error":
+			text(ui.StyleWarn, tr.T("SIM card fault"))
+		default:
+			op := ""
+			if c.tel.Registered {
+				op = c.tel.Operator
+			}
+			if op != "" {
+				text(ui.StyleAccent, tr.T("SIM card ready: %s", op))
+			} else {
+				text(ui.StyleAccent, tr.T("SIM card ready"))
+			}
+		}
+		next()
+	case setupAccount:
+		s.Title = tr.T("Kario account")
+		text("", tr.T("A Kario account keeps contacts and calendar in step with your other devices, and locks a lost phone. It is optional: Settings › Accounts signs in later."))
+		if accts := c.accounts.file.Accounts; len(accts) > 0 {
+			text(ui.StyleAccent, tr.T("Signed in: %s", accts[0].User))
+			next()
+			s.Focus = "setup-next"
+		} else {
+			item("acct-sign", tr.T("Sign in"), "")
+			next()
+		}
+	case setupPrivacy:
+		s.Title = tr.T("Privacy")
+		text("", tr.T("What the phone may do; Settings changes each later."))
+		sub := tr.T("Off: no app gets the phone's position, and satellites stay off")
+		if !c.settings.LocationOff {
+			sub = tr.T("Apps ask before they use it")
+		}
+		toggle("priv-loc", tr.T("Location"), sub, !c.settings.LocationOff)
+		if c.loc.net.loc != nil {
+			toggle("priv-netloc", tr.T("Network location"), tr.T("Asks a server where nearby Wi-Fi and cell towers are: a position sooner, with less power"),
+				!c.settings.LocationNetworkOff)
+		}
+		toggle("priv-update", tr.T("Automatic system updates"), tr.T("Downloads and installs system updates by itself"), c.settings.AutoSystemUpdate)
+		next()
+	case setupKeys:
+		s.Title = tr.T("Keys")
+		for i, l := range c.setupKeyLines() {
+			s.Body = append(s.Body, ui.Node{Kind: ui.KindItem, ID: "key:" + strconv.Itoa(i), Title: l[0], Subtitle: l[1]})
+		}
+		item("setup-next", tr.T("Start using the phone"), "")
+	}
+	text(ui.StyleDim, tr.T("Back: the step before · right softkey: skip"))
+	return s
+}
+
+func setupOnOff(on bool) string {
+	if on {
+		return tr.T("On")
+	}
+	return tr.T("Off")
+}
+
+// setupKeyLines are the keys step's rows, for the phone's own keys: what
+// to press and what it does.
+func (c *Core) setupKeyLines() [][2]string {
+	var out [][2]string
+	add := func(k, what string) { out = append(out, [2]string{k, what}) }
+	if c.ime.Keypad() == ime.T9Pad {
+		add(tr.T("↑ ↓ and OK"), tr.T("Move and open: try it on these rows"))
+		add(tr.T("Left softkey"), tr.T("Options for what is in focus"))
+		add(tr.T("Right softkey or C"), tr.T("Back"))
+		add(tr.T("Red key"), tr.T("Back to standby"))
+		add(tr.T("1–9 in the menu"), tr.T("Open an app at once"))
+		add(tr.T("Digits on standby"), tr.T("Dial a number"))
+	} else {
+		add(tr.T("↑ ↓ and Enter"), tr.T("Move and open: try it on these rows"))
+		add("Tab", tr.T("Options for what is in focus"))
+		add(tr.T("Esc or Backspace"), tr.T("Back"))
+		add("/", tr.T("Search for an app, a setting, a contact or a command"))
+		add(tr.T("Letters on standby"), tr.T("Search; digits dial"))
+		add(tr.T("F4 (red key)"), tr.T("Back to standby"))
+	}
+	if c.touchSKU() {
+		add(tr.T("Tap"), tr.T("Open what you touch"))
+		add(tr.T("Swipe in from the left edge"), tr.T("Back"))
+	}
+	return out
+}
+
+// setupAction runs a choice on the wizard's screens; false for another
+// screen's.
+func (c *Core) setupAction(v *View, node *ui.Node, act ui.Action) bool {
+	if !strings.HasPrefix(v.S.ID, setupPrefix) {
+		return false
+	}
+	id := act.ID
+	if node != nil && act.ID == ui.ActionOpen {
+		id = node.ID
+	}
+	switch {
+	case id == "setup_skip":
+		c.setupGo(1, setupSkipped)
+	case id == "setup_rest":
+		order := c.setupOrder()
+		if c.setup.file.Steps == nil {
+			c.setup.file.Steps = map[string]string{}
+		}
+		for _, s := range order[max(indexOf(order, c.setupStep()), 0):] {
+			if c.setup.file.Steps[s] == "" {
+				c.setup.file.Steps[s] = setupSkipped
+			}
+		}
+		c.setupFinish()
+	case id == "setup_call":
+		if d := c.appByID(appDialer); d != nil {
+			c.Launch(d, "")
+		}
+	case id == "setup-next":
+		c.setupGo(1, setupDone)
+	case strings.HasPrefix(id, "lang:"):
+		i, _ := strconv.Atoi(strings.TrimPrefix(id, "lang:"))
+		if err := c.setLocale(ui.SettingLanguage, float64(i)); err != nil {
+			c.showToast(err.Error())
+			return true
+		}
+		c.saveSettings()
+		c.setupGo(1, setupDone)
+	case id == "time-auto":
+		on := 0.0
+		if c.settings.ManualTime {
+			on = 1
+		}
+		c.setupSet(ui.SettingAutoTime, on)
+	case id == "time-24":
+		on := 0.0
+		if c.settings.Clock12 {
+			on = 1
+		}
+		c.setupSet(ui.SettingClock24, on)
+	case id == "time-zone":
+		c.setupOpen("datetime")
+	case id == "wifi-pick":
+		c.setupOpen("wifi")
+	case id == "sim-pin":
+		c.askSimPin()
+	case id == "acct-sign":
+		c.setupOpen("accounts")
+	case id == "priv-loc":
+		on := 0.0
+		if c.settings.LocationOff {
+			on = 1
+		}
+		_, _ = c.locationSetting(ui.SettingArgs{Key: ui.SettingLocation, Value: on})
+	case id == "priv-netloc":
+		if err := c.locSetNetwork(c.settings.LocationNetworkOff); err != nil {
+			c.showToast(err.Error())
+		}
+	case id == "priv-update":
+		on := 0.0
+		if !c.settings.AutoSystemUpdate {
+			on = 1
+		}
+		c.setupSet(ui.SettingAutoSystemUpdate, on)
+	}
+	if top := c.sys.top(); top == v && c.setup.on {
+		v.replace(c.wizardScreen())
+	}
+	return true
+}
+
+// setupSet changes a system setting as Settings does.
+func (c *Core) setupSet(key string, v float64) {
+	if err := c.settingsSet(key, v); err != nil {
+		c.showToast(err.Error())
+	}
+}
+
+// setupOpen opens Settings at one of its pages; its last Back comes back
+// to the wizard (setupReturn).
+func (c *Core) setupOpen(page string) {
+	if s := c.appByID(appSettings); s != nil {
+		c.Launch(s, page)
+	}
+}
