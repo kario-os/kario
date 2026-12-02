@@ -151,6 +151,7 @@ yocto/meta-phone/recipes-phone/phone-ota/files/rescue:rescue_wipe 2 run
 cmd/phone-ota-delta/main.go:apply 1 sys
 cmd/phone-rescue/main.go:logf 1 sys
 cmd/phone-rescue/ui.go:uiMain 1 sys
+hal/lastboot/lastboot.go:GuardPanics 1 sys
 hal/led/uleds.go:NewUser 1    sys
 hal/nfc/nci.go:OpenNCI 1      sys
 hal/nfc/wake.go:WakeSource 1  sys
