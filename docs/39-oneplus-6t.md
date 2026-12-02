@@ -299,16 +299,29 @@ Kario 的内核都强制 lockdown（integrity，`phone-lockdown.cfg`；6T 的基
 
 ### 8.4 屏幕上是「QUALCOMM CrashDump Mode」
 
-这是引导固件的崩溃转储模式。固件的下载模式开着时复位（panic 后的重启，或内核卡死后硬件看门狗的复位；TrustZone 也可能自己把看门狗的复位当成崩溃），它就停在这里，留着内存等人转储，USB 上是 `05c6:900e`（QUSB_BULK），等高通的工具来读。Kario 什么都不在跑，手机一直停着，直到有人按住电源键。机主用镜像 016 的手机就停在过这里，谁也说不出为什么（那个内核 `CONFIG_PANIC_TIMEOUT=0`，也没有卡死检测）；[41](41-design-gaps.md) §13 的黑屏也是。有了 §14.63 的 kario-bsp 补丁，6T 的内核开机就把下载模式关掉，panic 5 秒后自己重启回 Kario，下一次开机存下内核的日志；那以后这个画面应该只在卡死、一直到硬件看门狗复位时出现，或在旧镜像上（是不是这样见 §14.63，**未上真机**）。出现时：
+这是引导固件的崩溃转储模式。固件的下载模式开着时复位（panic 后的重启，或内核卡死后硬件看门狗的复位；TrustZone 也可能自己把看门狗的复位当成崩溃），它就停在这里，留着内存等人转储，USB 上是 `05c6:900e`（QUSB_BULK），等电脑来读（§8.5）。Kario 什么都不在跑，手机一直停着，直到有人按住电源键。机主用镜像 016 的手机就停在过这里，谁也说不出为什么（那个内核 `CONFIG_PANIC_TIMEOUT=0`，也没有卡死检测）；[41](41-design-gaps.md) §13 的黑屏也是。有了 §14.63 的 kario-bsp 补丁，6T 的内核开机就把下载模式关掉，panic 5 秒后自己重启回 Kario，下一次开机存下内核的日志；那以后这个画面应该只在卡死、一直到硬件看门狗复位时出现，或在旧镜像上（是不是这样见 §14.63，**未上真机**）。出现时：
 
 1. 把整个屏幕拍下来（固件写在上面的几行不在任何文件里）。记下时间、出事前手机在做什么（亮屏还是熄屏、通话、充电、屏幕上的应用），起来以后记下镜像（`cat /usr/share/phone/source.txt`）。
-2. 手边有电脑时 `lsusb | grep 05c6`（应该是 `05c6:900e`），到此为止：不用 MSM 下载工具，也不用 edl 的写入命令（§3.4）。不读内存转储：那要高通的工具和这台手机的引导程序（[41](41-design-gaps.md) §13）。
+2. 手边有电脑时 `lsusb | grep 05c6`（应该是 `05c6:900e`），先照 §8.5 把内存转储下来再做第 3 步：只读，不要 firehose 引导程序，复位以后就没了。不用 MSM 下载工具，也不用 edl 的写入命令（§3.4）。
 3. 重启：拔掉 USB 线，按住电源键直到出现 bootloader 的标志（像出 EDL 那样最多 40 秒，§9.1；不行就电源 + 音量上 20 秒）。别用别的办法断电：ramoops 在内存里。
 4. Kario 起来以后先读这次开机存下的东西，别的都放后面：
    - 有 phone-lastboot 的镜像（§14.52）：设置 › 关于手机 › 上次重启（连下面那一行一起拍），再 `kario device bugreport`（开发者模式，[27](27-usb-typec.md) §4）：它打出 `last restart:` 和内核的那一行，zip 里的 `restarts/last.txt` 第一行就是它，下面列出崩溃那次启动的文件。或者经 USB 控制台（§7）：`phone-lastboot show; tar czf /tmp/crash.tgz /var/lib/phone/crashes`。
    - 在它之前的镜像（016 和更早）：systemd-pstore 已经把 pstore 里的东西挪到了 `/var/lib/systemd/pstore`：`ls -lR /var/lib/systemd/pstore; tar czf /tmp/crash.tgz /var/lib/systemd/pstore`。
    - 两种都要：`journalctl -b -1 -o short-iso > /tmp/journal-1.txt`（崩溃那次启动的日志，写到 userdata 上的那么多）和 `dmesg | grep -i -e ramoops -e pstore > /tmp/ramoops.txt`（这块区域的 ECC 错误说明复位没把它完整留下）。
 5. 带回来：照片、zip 或 `/tmp/crash.tgz`、`/tmp/journal-1.txt`、`/tmp/ramoops.txt`（经 USB 控制台的网络 `scp root@172.16.42.1:/tmp/crash.tgz .`，§7），文本里的序列号照 §8.2 那样遮掉。什么都没存下（上次重启是「断电」，目录是空的）说明结束这个模式的那次复位没保住内存：也记下来，它回答 §14.63 第 4 步。
+
+### 8.5 读 CrashDump：内存转储（Honor 的办法）
+
+停在 900e 的手机讲 Sahara 的内存调试（memory debug）协议：引导固件自己报出一张内存区域表，电脑照表一块块读，不要 firehose 引导程序，也不往手机写任何东西。2026-12-01 Honor 这样读了一次 CrashDump，几分钟就知道是谁让手机停下的（§14.64、§16.21）。以后看到「QUALCOMM CrashDump Mode」都这样读，读完再做 §8.4 的第 3 步。
+
+1. 电脑上（不进镜像）：把 [bkerler/edl](https://github.com/bkerler/edl)（GPLv3，Python）装进一个 venv。让普通用户能打开 05c6 的设备：`/etc/udev/rules.d/51-qcom-edl.rules` 写一行 `SUBSYSTEM=="usb", ATTR{idVendor}=="05c6", MODE="0666"`，再 `sudo udevadm control --reload; sudo udevadm trigger`。
+2. 在一个新目录里（比如 `dump-20261201-1246`）跑 `edl.py memorydump`（Honor 用的命令）。它先列出区域表，再把每个区域存成一个文件；看到全部读完、没有报错再往下走（Honor 那次：44 个区域，共 8.1 GB）。下面的文件名以工具列出的为准。
+3. 依次读四样东西：
+   - TrustZone 的诊断日志，在 OCIMEM 的 0x14693000。OCIMEM 从 0x14680000 起，共 256 KiB，日志在 OCIMEM 那个文件的 0x13000 处：`dd if=OCIMEM.BIN bs=4096 skip=19 count=8 2>/dev/null | strings -n 6 > tzdiag.txt`（没找到就 `strings -n 6 OCIMEM.BIN | grep -e NOC -e Fatal` 搜整块）。看 `Fatal Error:` 和它前面几行：`SYSTEM_NOC ERROR`、`CONFIG_NOC ERROR` 是片上总线的错误（怎么读见 §14.64），`XPU` 是内存保护，`WDog` 是看门狗。方括号里是开机以来 19.2 MHz 计数器的值，除以 19 200 000 得到秒；内核比它晚起大约 4 s（引导固件的时间）。
+   - pstore 的控制台。ramoops 从 0xac300000 起，共 4 MiB（DT 的 `ramoops@ac300000`）；前 1.5 MiB 是 6 个 panic 记录，控制台那块在 0xac480000，256 KiB。它开头 12 字节是头（`DBGC`、写到哪里、写了多少），后面是文本，写满了从头接着写。在区域表里找包含 0xac480000 的 DDR 区域，记下它的起始地址 BASE：`dd if=DDR.BIN bs=4096 skip=$(( (0xac480000 - BASE) / 4096 )) count=64 2>/dev/null | strings -n 4 > console-ramoops.txt`。这是内核直到 SoC 复位那一刻的控制台，结束 900e 的那次复位保不住内存时（§8.4 第 4 步什么都没有）也在。要确认它是全的，在 DDR 文件里搜它的最后一行：printk 的环形缓冲区也在内存里。
+   - PMIC 的复位原因，在区域表里名字带 PMIC 或 PON 的那块。PS_HOLD 热复位是 SoC 自己要的复位（TrustZone 的致命错误、看门狗、内核重启都走这条路）；KPDPWR 是长按电源键。Honor 那次是 PS_HOLD 热复位。怎么解码这块 Honor 的记录里没写，下次请补上。
+   - 照片上固件写的几行（§8.4 第 1 步）。
+4. 带回来：`tzdiag.txt`、`console-ramoops.txt`（序列号照 §8.2 遮掉）、工具列出的区域表、复位原因、照片。转储本身是整块内存，里面有手机当时内存里的一切（Wi-Fi 密码、短信、密钥）：只在自己的电脑上读，别上传，读完删掉。
 
 ## 9. 回到 Android
 
@@ -2287,7 +2300,7 @@ panic 以后 ramoops 存下记录，5 秒后热重启（`CONFIG_PANIC_TIMEOUT=5`
 
 ### 14.63 开机关掉崩溃转储模式：panic 后重启回 Kario（整机；**未上真机**）
 
-做了什么：kario-bsp 给 linux-sdm845 的补丁 `0003-arm64-dts-qcom-sdm845-Describe-the-download-mode-register.patch` 在设备树里写上 sdm845 在 `0x1fc0000` 的 TCSR 块，把其中的 `TCSR_BOOT_MISC_DETECT`（`0x1fd3000`，一加给 6 和 6T 的厂商内核里叫 `tcsr-boot-misc-detect`）设成 scm 节点的 `qcom,dload-mode`。`qcom_scm` 在 probe 时把固件的下载模式写到那里，`qcom_scm.download_mode=` 不要求就是关，正常关机时再写一次关；没有寄存器时（sdm845 的设备树原来没有，这个 TrustZone 有没有旧的 SCM 调用不知道）它什么也写不了，固件开着的下载模式就一直开着，panic 后的重启或看门狗的复位都可能停在崩溃转储模式（§8.4）。默认关的理由：手机得自己回来（闹钟、来电）；我们要读的是内核自己的日志，ramoops 在热重启后还留着；转储模式留下的整块内存要高通的工具、这台手机的引导程序和对得上的 vmlinux，这里没人用。要转储时 root 用 `echo full > /sys/module/qcom_scm/parameters/download_mode` 打开，到下一次正常重启为止。耗电：开机时进一次 TrustZone，之后什么都没有。内核其余的部分：`CONFIG_PANIC_TIMEOUT=5`（§14.52）；没有卡死检测（kario-bsp 另一项改动）时卡死不会 panic，30 秒后由硬件看门狗复位（第 5 步）。kario-bsp 的 `tests/dload-test.py` 对着那个 tag 的 `sdm845.dtsi` 查这个寄存器，给了 Linux 源码树时用那个 tag 的 `dtc` 编出 6T 的设备树（2026-12-01：属性和块都在里面，没有新警告；kario-bsp 的 `make test` 通过）。6T 的内核本身没编。
+做了什么：kario-bsp 给 linux-sdm845 的补丁 `0003-arm64-dts-qcom-sdm845-Describe-the-download-mode-register.patch` 在设备树里写上 sdm845 在 `0x1fc0000` 的 TCSR 块，把其中的 `TCSR_BOOT_MISC_DETECT`（`0x1fd3000`，一加给 6 和 6T 的厂商内核里叫 `tcsr-boot-misc-detect`）设成 scm 节点的 `qcom,dload-mode`。`qcom_scm` 在 probe 时把固件的下载模式写到那里，`qcom_scm.download_mode=` 不要求就是关，正常关机时再写一次关；没有寄存器时（sdm845 的设备树原来没有，这个 TrustZone 有没有旧的 SCM 调用不知道）它什么也写不了，固件开着的下载模式就一直开着，panic 后的重启或看门狗的复位都可能停在崩溃转储模式（§8.4）。默认关的理由：手机得自己回来（闹钟、来电）；我们要读的是内核自己的日志，ramoops 在热重启后还留着；转储模式留下的整块内存不用高通的工具也读得出（§8.5），可只有手机停在那里等人的时候才读得到。要转储时 root 用 `echo full > /sys/module/qcom_scm/parameters/download_mode` 打开，到下一次正常重启为止；要从开机就开着（§14.64 那种开机十几秒就出的错），在内核命令行加 `qcom_scm.download_mode=full`（§14.64 讲怎么一次性加）。耗电：开机时进一次 TrustZone，之后什么都没有。内核其余的部分：`CONFIG_PANIC_TIMEOUT=5`（§14.52）；没有卡死检测（kario-bsp 另一项改动）时卡死不会 panic，30 秒后由硬件看门狗复位（第 5 步）。kario-bsp 的 `tests/dload-test.py` 对着那个 tag 的 `sdm845.dtsi` 查这个寄存器，给了 Linux 源码树时用那个 tag 的 `dtc` 编出 6T 的设备树（2026-12-01：属性和块都在里面，没有新警告；kario-bsp 的 `make test` 通过）。6T 的内核本身没编。
 
 - 跑（kario-bsp 固定的版本里有这个补丁的镜像；`ssh root@172.16.42.1`）：
   1. `cat /sys/module/qcom_scm/parameters/download_mode; dmesg | grep -i -e 'download mode' -e qcom_scm`。
@@ -2299,6 +2312,62 @@ panic 以后 ramoops 存下记录，5 秒后热重启（`CONFIG_PANIC_TIMEOUT=5`
 - 改不改：第 1 步有 `failed to set download mode: <错误>`：TrustZone 不让经 SCM 读写这个寄存器，内核没有别的路，这个补丁在这个固件上没用；记下错误。第 1 步对、第 2 步却进了 CrashDump 画面：固件不是看这个寄存器决定的，或者它自己又把模式打开了；第 4 步能分清（那里也没有画面：不是这个寄存器）。第 2 步重启了、第 5 步却进了 CrashDump 画面：TrustZone 自己把看门狗的复位当成崩溃（它的调试镜像；下载模式关着时 `qcom_scm` 在 probe 时请它关掉，回答不记日志）：那么检测器抓不到的卡死还是停在那里，测试的人照 §8.4 做。
 - 记在：这一节和 §8.4（日期、镜像、照片上是什么）；结果替换 [17](17-app-sandbox.md) §5.2 里的「**未上真机**」；中英文一起改。
 - 不要：在装更新或在写重要东西时做第 2、4 步；第 4 步以后把转储模式开着日常用（正常重启一次就关了）。
+
+### 14.64 基带起来以后 SYSTEM_NOC 上的安全违规：怎么二分（整机；**未上真机**）
+
+2026-12-01 Honor 读的转储（§8.5、§16.21）：userdata 布局刷好后的第一次开机，基带起来 1.5 s 后，TrustZone 截住片上总线 SYSTEM_NOC 上的一次安全违规，直接进了 CrashDump，Linux 来不及打印任何东西；PMIC 记的是 PS_HOLD 热复位。只有这一个样本，之前几次 userdata 布局的开机基带都正常。
+
+- TZ 日志：`ERRLOG0_LOW = 0x415`、`ERRLOG0_HIGH = 0x3f`、`ERRLOG1_LOW = 0x12b`、`ERRLOG1_HIGH = 0x2101`、`ERRLOG2_LOW = 0x92adf300`、`ERRLOG3_LOW = 0x200`，然后 `Fatal Error: NOC_ERROR`，CPU 1 上的 FIQ 198。按 Arteris FlexNoC 通用的格式读（高通没公开 SDM845 的）：ERRLOG0 的 bit 10:8 是错误码，4 是安全违规；ERRLOG0_HIGH 是长度减一，64 字节；ERRLOG2 是地址 0x92adf300，在 mpss（0x8e000000–0x957fffff，基带的内存，基带起来以后只归它）里面；ERRLOG1 是路由号，说明是哪个主设备发的，要高通的 SDM845 路由表才解得开；ERRLOG3 当作用户位（当作地址的高 32 位，地址就不在内存里了）；ERRLOG0 的操作码对不上通用格式，是读是写不知道。TZ 的时间戳 0x16e73f3d 是开机 20.0 s，对到内核大约 16.0 s。
+- 内核最后几行：14.52 s `ipa 1e40000.ipa: received modem running event`、`remoteproc3 … is now up`，15.70 s `qcom-q6v5-mss 4080000.remoteproc: Handover signaled, but it already happened`。这一行不是基带重启：从报告 001 起每次开机都有，总在 `is now up` 以后 1.1–1.2 s（报告 011 里 cdsp 也有）。7.1-rc1 给 SMP2P 加的 v2（42c4cf5d4828）在协商了 SSR 应答以后，每来一次中断都把所有入站位记的「上次的值」清零，提交说明写的却是「检测到 SSR 时」；于是下一次中断把还是 1 的位都当成新的上升沿再报一遍。收到的一方都挡住了重复（q6v5 的 `handover_issued`、IPA 的 `notified`），所以只多一行日志，它不碰内存，和这次崩溃无关。上游到 master 都还是这样。kario-bsp 给 linux-sdm845 的补丁 `0004-soc-qcom-smp2p-Reset-the-inbound-values-only-on-a-restart.patch` 只在对方真的重启了才清零（kario-bsp 的 `tests/smp2p-test.py`：一个位置 1 以后它的处理函数只跑一次，对方重启以后再跑一次；原来的代码每次中断都再跑）；带它的镜像上这一行应该不再出现（**未上真机**）。
+- 谁会碰 mpss，看 `drivers/interconnect/qcom/sdm845.c` 的拓扑：SYSTEM_NOC 上过的是 aggre1（UFS、SD 卡、QUP1、PCIe0）、aggre2（IPA、加密引擎、QDSS、USB、QUP2、PCIe1）、PCIe、GIC 和 IMEM。GPU（走 mem_noc）、视频编解码 venus、显示和相机（走 mmss_noc）不经过它，排除；基带自己的主设备在 mpss 里是允许的。
+  - IPA：6T 上它的固件由 Linux 加载（`qcom,gsi-loader = "self"`），在 ipa-fw（0x8c400000）和 ipa-gsi（0x8c410000），都不在 mpss 里；`IPA driver setup completed` 在基带起来以前。基带「正在启动」时驱动给 IPA 的微控制器上电、把 SMP2P 上的时钟回答复位；「已经起来」（`received modem running event`）时只记这一行。之后基带经 QMI 和 IPA 驱动握手，成功时什么也不记：正在这个窗口里。
+  - Wi-Fi：WCN3990 的固件跑在基带的处理器上。正常的开机（报告 016）handover 那行之后 0.09 s 就是 ath10k 的 `qmi chip_id`，接着 `qmi fw_version`：也在这个窗口里。ath10k 只把 wlan-msa（0x8df00000，1 MiB，紧挨在 mpss 下面）分给 Wi-Fi，范围外的一律拒绝，分不到 mpss 的页；可 WCN3990 的拷贝引擎自己就是一个 DMA 主设备。
+  - 其余：rmtfs 用 0xf5b00000 那块（不在 mpss 里），也是它启动基带（`rmtfs -r -P -s`）；memshare 内核和用户态里都没有。第一次开机 ext4 在扩、UFS 很忙，可 UFS、USB、QUP 都经过 SMMU，地址错了先报的是 SMMU 的错误。sdm845-mainline 关掉了加密引擎（`crypto@1dfa000`：用它会陷进 TrustZone、硬复位）。
+- 7.1-rc1 里查过：`qcom_q6v5_mss`（新 SoC；sdm845 不设 `need_pas_mem_setup`）、`qcom_q6v5.c`（2025-09 以来没变）、`drivers/net/ipa`（IMEM 那块改从设备树读，sdm845 上还是 0x146bd000、0x2000，和以前一样；其余是 IPA v5 的）、ath10k 的 QMI：没有碰 mpss 的回归。Kario 原样用 sdm845-mainline 的设备树，它和上游 7.1-rc1 在基带、IPA、Wi-Fi 和保留内存这几个节点上一样。
+- 固件：sdm845-mainline 的 firmware-oneplus-sdm845 只有 `enchilada` 一个目录，6 和 6T 共用（上游 6T 的设备树也指向它）；6T 的 MBA 每次开机都验过、跑起来了。是不是和这台 6T 自己 `modem` 分区里的同一版：第 5 步。
+
+所以还说不出是谁。二分的开关是内核的 `module_blacklist=`（逗号分开的模块名，内核加载模块时照它拒绝；这三个都编成了模块）：
+
+| 模块 | 关掉的 | 代价 |
+|---|---|---|
+| `ipa` | IPA | 没有移动数据；电话、短信、Wi-Fi 还在 |
+| `ath10k_snoc` | Wi-Fi | 没有 Wi-Fi |
+| `qcom_q6v5_mss` | 基带 | 没有电话、短信、移动数据，也没有 Wi-Fi（它的固件跑在基带上）；rmtfs 起不来、一直重启，不碍事；充电模式也不加载它 |
+
+- 跑（装着 userdata 布局的 6T，镜像照旧）：
+  1. 复现率：同一个安装正常重启 10 次（Shell 的电源菜单或 `systemctl reboot`）。每次起来记上次重启（§14.52）和 `dmesg | grep -e 'is now up' -e 'Handover signaled' -e 'qmi chip_id' -e 'ipa 1e40000'`。10 次都不出：是第一次开机才有的条件（ext4 在扩，什么都是第一次），那就重刷、看第一次开机，做 3 次（`fajita-flash.sh flash` 重写 userdata，手机上 Kario 的数据没了）。
+  2. 每次 CrashDump：照 §8.5 读，ERRLOG1、ERRLOG2、ERRLOG3 和上面的比。带 §14.63 补丁的镜像出错时不停在 CrashDump，重启回来，上次重启是「复位（没有正常关机）」、控制台停在 16 s 左右：数次数照样数，要转储时用第 4 步的命令行。
+  3. 10 次里出 2 次以上：分别关掉 `ipa`、`ath10k_snoc`、`qcom_q6v5_mss`，每个 10 次（第一次开机才出的，每个 3 次，用第 4 步）。正常重启的长期关法（userdata 布局的根可写；A/B 布局只能用第 4 步）：`echo 'blacklist ipa' > /etc/modprobe.d/zz-noc.conf; sync; systemctl reboot`，起来以后 `lsmod | grep -w ipa` 是空的。换下一个就改这个文件，做完删掉。udev 按别名加载模块，`blacklist` 挡得住（充电模式就是这样关掉基带和 Wi-Fi 的）。
+  4. 只这一次开机（第一次开机，或要从开机就开着转储模式）：在电脑上把启动镜像的命令行加上开关，用 `fastboot boot` 起一次（同 §14.24 工厂模式的做法）：
+
+     ```
+     cd ~/kario-images
+     unpack_bootimg --boot_img boot-oneplus-fajita.img --out kario | tee kario.txt
+     C=$(sed -n 's/^command line args: //p' kario.txt)      # 核对：就是镜像自己的命令行
+     for m in ipa ath10k_snoc qcom_q6v5_mss; do
+       mkbootimg --header_version 0 --kernel kario/kernel --ramdisk kario/ramdisk \
+         --cmdline "$C module_blacklist=$m qcom_scm.download_mode=full" \
+         --base 0 --pagesize 4096 --kernel_offset 0x8000 --ramdisk_offset 0x01000000 \
+         --second_offset 0x00f00000 --tags_offset 0x100 -o no-$m.img
+     done
+     fastboot boot no-ipa.img
+     ```
+
+     `qcom_scm.download_mode=full` 让带 §14.63 补丁的镜像出错时也停在 CrashDump；旧镜像本来就停在那里。第一次开机：`fajita-flash.sh -n flash` 打出它要跑的 fastboot 命令，照着手工跑，最后的 `fastboot reboot` 换成 `fastboot boot no-ipa.img`。起来以后 `cat /proc/cmdline` 里有这两个，`lsmod | grep -w -e ipa -e ath10k_snoc -e qcom_q6v5_mss` 里没有关掉的那个。
+  5. 固件版本（经 USB 控制台，§7；只读挂，不写那个分区）：
+
+     ```
+     mkdir -p /tmp/modem && mount -o ro -t vfat /dev/disk/by-partlabel/modem_b /tmp/modem
+     strings /tmp/modem/image/modem.b* | grep -m1 -o 'QC_IMAGE_VERSION_STRING=MPSS[^ ]*'
+     strings /lib/firmware/qcom/sdm845/OnePlus/enchilada/modem.mbn | grep -m1 -o 'QC_IMAGE_VERSION_STRING=MPSS[^ ]*'
+     umount /tmp/modem
+     ```
+
+     `modem_a` 也做一遍。挂不上（内核里没有 vfat）时，`dd` 出分区，在电脑上 `mount -o loop,ro`。
+- 应该（怎么读）：关掉哪一个以后 10 次都不出、开着时出，就是它那条路：`ipa` 是 IPA 和基带的握手或 IPA 的 DMA，`ath10k_snoc` 是 Wi-Fi 的 MSA 握手或拷贝引擎；只有关掉 `qcom_q6v5_mss` 才不出，是基带起来以后的别的什么（rmtfs 的服务、基带自己）。关了基带还出：和基带无关，这时 mpss 不归基带，转储里的地址会在别处。几次转储的地址和路由号都一样：同一个主设备、同一块缓冲区；每次不一样：有东西在乱写。第 5 步两行一样：固件就是这台手机的那一版；不一样：记下两行，先别换（要把 `modem.mdt` 和 `modem.bNN` 合成一个 `.mbn`，还没写）。
+- 改不改：等第 3 步说清是哪条路再改那个驱动；现在什么也不改。
+- 记在：这一节和 §16.21（每次开机一行：日期、镜像、第几次、出没出、上次重启、开关）；中英文一起改。
+- 不要：往 `modem` 分区写任何东西；把 `zz-noc.conf` 留在日常用的手机上；用 MSM 下载工具或 edl 的写入命令（§3.4）。
 
 ## 15. A/B 布局：上手机之前要查的
 
@@ -2451,7 +2520,7 @@ phone-abcopy --write | tee /var/lib/kario-test/abcopy-write.txt; echo "exit $?"
 
 不要做（除了 §14.1 的）：在不稳定的手机上、没有备份时做；在不是手机一直在用的那个槽上跑 `--write`；自己把 `fw-b/` 写回去（要写回时问机主）；`dd` 写别的分区。
 
-## 16. 真机实测记录（2026-11-22 到 11-30）
+## 16. 真机实测记录（2026-11-22 到 12-01）
 
 §9.1 那台国行 6T，在另一台电脑上照 §13、§14 又跑了几轮：先是 Nura 上的 chroot（§13.4，2026-11-22、11-23），2026-11-24 第一次刷整机（§13.5），2026-11-25 第二次（§16.10），2026-11-26 第三次（报告 007：完整自测 204/204，§16.10 开头；§16.12、§16.13），2026-11-27 第四次（报告 008：手动检查和 `$W perf`，没跑自测；§8.1、§16.14），2026-11-28 第五次（报告 009；§16.15、§16.19），2026-11-29 第六次（报告 011，`bd0a31d` 的内测镜像：账号、推送、回 OxygenOS；§16.19）。下面按主题记下手机上实际看到的事：哪天、看到了什么、是**实测**还是**推断**、Kario 现在怎么做。序列号这类只属于这台手机的号码不写。和本文别处说的不一样时，以这里为准，别处标着出处。
 
@@ -2806,3 +2875,10 @@ phone-abcopy --write | tee /var/lib/kario-test/abcopy-write.txt; echo "exit $?"
 - **改了**（2026-11-30，**未上真机**）：A/B 布局的 `flash`、`test` 只用一个槽，没标过成功的那个；另一个槽（分区和属性）和 userdata 原样留着，新构建用完次数以后 ABL 退回那里（§15.3，[43](43-phone-partitions.md) §4）；两个槽都没标过成功时拒绝，除非 `--slot`。`fajita-flash.sh slots` 打出槽的状态，`flash`、`test`、`restore` 写以前和设完活动槽以后也打，两个槽都不可启动时说怎么出来。`yocto/kas/ab-debug.yml`：试机的 A/B 镜像带 USB 控制台和屏幕上的开机日志，initramfs 里起不来时停在 USB 串口 shell 上、不重启（`phone.debug=hold`，取自 img-016 的 a3b0dec，§4）。`yocto/fajita-flash-test.py` 的模拟手机：以前的脚本刷一个起不来的 A/B 构建以后停在 fastboot、两个槽都不可启动，现在的退回另一个槽里的 OxygenOS 或 userdata 布局的 Kario。
 - **和起得来的启动镜像比**（011-trial 的 `boot-oneplus-fajita.img` 对 015 的 `….abboot`，在电脑上读的，自己写的解包脚本，没有 `unpack_bootimg`）。一样的：头版本 0、页 4096、§1 的各偏移、没有 second；内核后面接的设备树逐字节相同（121 100 字节）；命令行都有 `root=`（ABL 就不加 `skip_initramfs` 和槽后缀，§1）；内核配置除了救援模式要的几项（`USB_STORAGE`、`EXFAT`、16×32 的字体）都一样，`DM_VERITY=y`。不一样的：压缩的内核 15 929 438 → 15 989 580 字节（解开多 128 KiB）；ramdisk 7 247 009 → 9 575 342 字节（initramfs 解开 17.5 → 23.4 MB，多了 `phone-avb`、`phone-rescue` 和救援模式的脚本）；整个镜像 23 187 456 → 25 571 328 字节；命令行 85 → 92 个字符。015 本身核对过的：根描述的签名用 initramfs 里的更新 CA 验得过，照描述算出的根哈希和描述的一样、和镜像里的哈希树对得上，ext4 的超级块正常，`partitions.conf` 是 `slots=abl`、`root=system`、`data=userdata`；initramfs 和 `phone-abslot` 在 sysfs 里按名字找分区（不要 udev），ABL 管槽的这条路不验 vbmeta（所以写不写 `vbmeta_a/b` 都一样）。没找到肯定的错，没有改。
 - **还要手机上看**（候选，都**未验证**）：(1) ABL 读不进这个启动镜像，内核根本没跑：比如一加的 ABL 对内核或 ramdisk 有大小上限（015 的 ramdisk 比 011 的大 2.3 MB），它不公开，有没有、多大**不知道**；那样屏幕上不会有内核的字，用 `ab-debug.yml` 的镜像一看便知。(2) `system_a`、`system_b` 是在不稳的 USB 上补写的，没读回核对：dm-verity 验不过时 initramfs 说 `slot a: dm-verity refused it` 或 `its data does not match the root hash`，10 秒后重启（`ab-debug.yml` 的镜像不重启，停在 USB 串口 shell 上）。(3) 内核起来以后很早就崩了：015 的内核还是 `CONFIG_PANIC_TIMEOUT=0`（`phone-pstore.cfg` 的 5 秒是之后加的），panic 以后停住，不会自己回 fastboot，所以 90 秒后在 fastboot 不像这一种，除非看门狗复位了它（**未核实**）。下一次照 §15.3：带 `ab-debug.yml` 构建，只刷一个槽，另一个槽留着 011-trial 那样起得来的 userdata 布局；起不来时拍屏幕（停在 initramfs 时再从 USB 串口 shell 看 `dmesg`），按住电源键重启，直到 ABL 用完次数退回，再从那里 `bringup-log -a` 取 pstore。
+
+### 16.21 userdata 布局刷好后第一次开机，基带起来以后 CrashDump（Honor，2026-12-01）
+
+- **实测**：bring-up 的 userdata 布局镜像（内核 `7.1.0-rc1-sdm845`，固件取自 `qcom/sdm845/OnePlus/enchilada/`），刷好以后第一次开机（initramfs 把 ext4 从 248 460 块扩到 28 836 027 块），systemd 和基带都起来了，之后屏幕上是「QUALCOMM CrashDump Mode」。Honor 照 §8.5 用 bkerler/edl 的 `memorydump` 读了转储（44 个区域，8.1 GB，没有错误）：TZ 日志、内核控制台的最后几行和 PMIC 的复位原因（PS_HOLD 热复位）抄在 §14.64；内存里 printk 的环形缓冲区也停在 15.70 s 那一行。pstore 里还有之前那次开机的日志：跑了 198 秒，关机时 `Not all DM devices detached, 1 left`，最后 `reboot: Restarting system with command 'bootloader'`。之前几次 userdata 布局的开机基带都正常。
+- **推断**：之前那次开机是 A/B 布局的系统（userdata 布局没有 device-mapper，那个留下的应该是 dm-verity 的根），正常结束。这一次是 SYSTEM_NOC 上某个主设备访问了基带的 mpss（0x92adf300，64 字节），TrustZone 当作致命错误复位，停在转储模式；是哪个主设备要高通的路由表才知道（§14.64）。重复的 handover 那一行每次开机都有，不是原因（§14.64）。
+- **改了**（2026-12-01，**未上真机**）：崩溃本身什么也没改。§8.5 写下怎么读 CrashDump，§14.64 写下怎么二分；kario-bsp 的补丁 `0004-…` 去掉重复的 handover 那一行（§14.64）。
+- **还要手机上看**：§14.64 的第 1–5 步。
