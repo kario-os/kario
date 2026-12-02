@@ -527,6 +527,10 @@ std::string_view MmModem::refusal() const {
     return mm::off_network(modem_->state, modem_->reg);
 }
 
+bool MmModem::on_network() const {
+    return modem_ && mm::on_network(modem_->state, modem_->reg);
+}
+
 void MmModem::end_hold() {
     lost_.reset();
     held_.reset();
@@ -589,7 +593,7 @@ void MmModem::power_down() {
 }
 
 std::string MmModem::roaming() const {
-    if (!modem_ || !mm::registered(modem_->reg)) return "";
+    if (!on_network()) return "";
     return roaming_kind(mm::roaming(modem_->reg), modem_->sim_mcc, modem_->net_mcc);
 }
 
@@ -691,9 +695,7 @@ void MmModem::maybe_connect() {
         if (!drop.empty() && !d.disconnecting) disconnect(drop, &Device::disconnecting, "mobile data");
         return;
     }
-    if (!plan_ || !d.sim_read || unknown || !up.empty() || d.connecting || d.connect_failed || d.attaching || !mm::registered(d.reg) ||
-        d.state < mm::ModemRegistered)
-        return;
+    if (!plan_ || !d.sim_read || unknown || !up.empty() || d.connecting || d.connect_failed || d.attaching || !on_network()) return;
     d.connecting = true;
     Apn a = plan_->internet;
     // Connected at home, a bearer may roam only when every kind of roaming
@@ -746,7 +748,7 @@ std::string MmModem::mms_blocked() const {
     if (loop_.now() >= mms_until_) return "the MMS access point was let go";
     if (!radio_ || !data_) return "mobile data is off";
     if (!roaming_allowed(roaming(), data_roaming_, national_)) return "roaming where mobile data may not be up";
-    if (!mm::registered(modem_->reg) || modem_->state < mm::ModemRegistered) return "not registered on the network";
+    if (!on_network()) return "not registered on the network";
     return "";
 }
 
@@ -1000,7 +1002,7 @@ Status MmModem::live_status() const {
     for (const auto& [lock, left] : modem_->retries)
         if (lock == modem_->lock) s.sim_tries = static_cast<int>(left);
     if (s.sim != "pin" && s.sim != "puk") s.sim_tries = 0;
-    s.registered = mm::registered(modem_->reg);
+    s.registered = on_network();
     s.op = modem_->op;
     s.rat = mm::rat(static_cast<std::uint64_t>(modem_->access));
     s.own = modem_->own.empty() ? "" : modem_->own.front();
@@ -1098,7 +1100,7 @@ void MmModem::publish() {
 }
 
 std::string MmModem::ims_key() const {
-    if (!modem_ || !mm::registered(modem_->reg)) return "";
+    if (!on_network()) return "";
     std::string rat = mm::rat(static_cast<std::uint64_t>(modem_->access));
     if (rat != "4G" && rat != "5G") return "";
     std::string key = std::format("{} {}", rat, modem_->reg);
@@ -1808,7 +1810,7 @@ void MmModem::ussd_initiate(std::string_view code, UssdReply done) {
     if (!valid_ussd(code)) return done(std::unexpected("invalid code"));
     if (!modem_ || !modem_->ussd) return done(std::unexpected("no modem that can send USSD"));
     if (modem_->state == mm::ModemLocked) return done(std::unexpected(kSimLocked));
-    if (!mm::registered(modem_->reg)) return done(std::unexpected(kNoNetwork));
+    if (!on_network()) return done(std::unexpected(kNoNetwork));
     if (modem_->ussd_busy || modem_->ussd_waiting) return done(std::unexpected("ussd session open"));
     ussd_request("Initiate", std::string(code), std::move(done));
 }

@@ -579,6 +579,42 @@ def main():
         t.ok("sms.ack", keys=keys)
         until(lambda: len(ctl.Messages()), lambda k: k == kept, "the message deleted")
 
+    # ModemManager says the registration (Modem3gpp) and the modem's state
+    # (Modem) in signals of their own, the state after. In between the
+    # status used to say registered, with bars, while a dial, a message or
+    # MMS was refused "not registered on the network" (and USSD went out):
+    # text_without_network's send failed there. Registered as the radio
+    # comes on and back in reach only once nothing is refused.
+    @case
+    def registered_only_once_it_can_send():
+        def held(what, leave, come_back):
+            until(lambda: t.ok("status"), lambda s: s["registered"], "registered")
+            leave()
+            until(lambda: t.ok("status"), lambda s: not s["registered"] and not s["operator"] and not s["rat"], "off the network " + what)
+            n = len(w.log())
+            ctl.HoldRegistered(True)
+            try:
+                come_back()
+                st = until(lambda: t.ok("status"), lambda s: s["operator"] == NET["operator"] and s["rat"] == "4G",
+                           "the registration but not the state " + what)
+                expect(not st["registered"] and st["signal"] == 0, (what, st))
+                for method, params in (("dial", {"number": "10010"}), ("sms.send", {"to": "10010", "text": "Anyone there?"}),
+                                       ("ussd.initiate", {"code": "*100#"}), ("mms.connect", {})):
+                    r = t.rpc(method, **params)
+                    expect(not r["ok"] and r["err"] == "not registered on the network", (what, method, r))
+                expect(not [e for e in since(n) if e.startswith(("CreateCall", "Create ", "Initiate", "Connect"))], since(n))
+            finally:
+                ctl.HoldRegistered(False)
+                t.rpc("mms.disconnect")
+            st = until(lambda: t.ok("status"), lambda s: s["registered"], "registered " + what)
+            expect(st["signal"] == 3, st)
+        held("(radio on)", lambda: t.ok("radio.set", on=False), lambda: t.ok("radio.set", on=True))
+        held("(back in reach)", lambda: ctl.Registration(2), lambda: ctl.Registration(1))
+        sid = t.ok("sms.send", to="10010", text="Anyone there?")["id"]
+        t.sms(lambda s: s["id"] == sid and s["state"] == "delivered", "delivered")
+        t.ok("sms.ack", keys=[sid + "@sent", sid + "@delivered"])
+        until(lambda: t.ok("status"), lambda s: s["data_state"] == "connected", "the data link back")
+
     # An emergency call still goes to the modem off the network, which
     # tries every network within reach; one the modem fails there ends
     # with cause no-network, which the user is told in words, not the
@@ -831,7 +867,8 @@ def main():
         expect(t.wait("unlock", lambda e: e.get("event") == "unlock")["ok"], "unlocked")
         st = t.status(lambda s: s["registered"], "registered after the PIN")
         expect(st["sim"] == "ready" and st["sim_tries"] == 0, st)
-        st = t.status(lambda s: s.get("emergency_numbers") == ["000"], "the SIM's emergency numbers")
+        # Already in that status, maybe: no status need follow it.
+        until(lambda: t.ok("status"), lambda s: s.get("emergency_numbers") == ["000"], "the SIM's emergency numbers")
         log = w.log()
         last_pin = len(log) - 1 - log[::-1].index("SendPin")
         expect("Enable True" in log[last_pin:], log)
@@ -853,7 +890,7 @@ def main():
     def sim_pin_settings():
         # Settings › SIM lock on ModemManager: Sim.EnablePin and Sim.ChangePin; the
         # lock's state is the 3GPP interface's EnabledFacilityLocks.
-        t.status(lambda s: s["registered"] and s["pin_lock"], "the PIN lock on after the PUK")
+        until(lambda: t.ok("status"), lambda s: s["registered"] and s["pin_lock"], "the PIN lock on after the PUK")
         t.ok("sim.change_pin", pin="4321", new_pin="2468")
         expect(t.wait("changed", lambda e: e.get("event") == "pin")["ok"], "PIN changed")
         t.ok("sim.pin_lock", pin="4321", on=False)

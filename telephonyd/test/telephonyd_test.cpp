@@ -1638,15 +1638,21 @@ static void test_data_roaming() {
 // The built-in backends by the names boards give (tools/sku.py MODEMS):
 // each reports its own name as Status.backend; an unknown name is none.
 // What ModemManager's modem state and registration refuse but emergency
-// calls, in the simulated modem's words; a failed call's cause.
+// calls, in the simulated modem's words; a failed call's cause. The status
+// says registered (on_network) exactly where nothing is refused: registered
+// in Modem3gpp with the modem's state not there yet is neither.
 static void test_modemmanager_refusals() {
-    using tel::mm::off_network;
+    using tel::mm::off_network, tel::mm::on_network;
     constexpr std::int64_t enabled = 6, searching = 7, registered = 8, connected = 11;
     CHECK(off_network(registered, 1).empty() && off_network(connected, 5).empty() && off_network(registered, 6).empty());
     CHECK(off_network(searching, 2) == tel::kNoNetwork && off_network(enabled, 0) == tel::kNoNetwork);
     CHECK(off_network(enabled, 4) == tel::kNoNetwork && off_network(tel::mm::ModemDisabled, 0) == tel::kNoNetwork);
     CHECK(off_network(enabled, 1) == tel::kNoNetwork);
     CHECK(off_network(enabled, 3) == tel::kEmergencyOnly && off_network(enabled, 8) == tel::kEmergencyOnly);
+    CHECK(on_network(registered, 1) && on_network(connected, 5) && on_network(registered, 10));
+    CHECK(!on_network(tel::mm::ModemEnabling, 1) && !on_network(enabled, 1) && !on_network(searching, 5) && !on_network(registered, 2));
+    for (std::int64_t state = -1; state <= 11; ++state)
+        for (std::int64_t reg = 0; reg <= 11; ++reg) CHECK(on_network(state, reg) == off_network(state, reg).empty());
     tel::Call failed{.id = "c1", .state = "ended", .reason = "failed", .error = "no network within reach", .cause = tel::kCauseNoNetwork};
     CHECK(failed.to_json().str("cause") == "no-network");
     failed.cause.clear();

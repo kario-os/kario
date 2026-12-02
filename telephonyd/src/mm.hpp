@@ -207,6 +207,8 @@ private:
     // Why the modem places no call or SMS but an emergency call now (failed,
     // off the network, emergency calls only), "" when it can or is gone.
     std::string_view refusal() const;
+    // mm::on_network of the modem; false without one.
+    bool on_network() const;
     void end_hold();
     void give_up_hold();
     Status live_status() const;

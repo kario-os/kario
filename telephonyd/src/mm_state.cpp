@@ -30,13 +30,17 @@ bool registered(std::int64_t reg) {
     }
 }
 
+bool on_network(std::int64_t state, std::int64_t reg) {
+    return registered(reg) && state >= ModemRegistered;
+}
+
 bool roaming(std::int64_t reg) {
     return reg == 5 || reg == 7 || reg == 10;
 }
 
 std::string_view off_network(std::int64_t state, std::int64_t reg) {
     if (reg == 3 || reg == 8) return kEmergencyOnly;  // denied, emergency only
-    if (!registered(reg) || state < ModemRegistered) return kNoNetwork;
+    if (!on_network(state, reg)) return kNoNetwork;
     return {};
 }
 

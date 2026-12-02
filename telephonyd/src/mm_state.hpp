@@ -45,6 +45,12 @@ std::string rat(std::uint64_t access);
 int bars(std::int64_t quality);
 // Whether Modem3gpp.RegistrationState means the network takes calls or SMS.
 bool registered(std::int64_t reg);
+// Whether a modem in `state`, registered so, is on the network: registered,
+// and its state registered or beyond. ModemManager says the two in signals
+// of their own; Status::registered and every refusal for want of a network
+// read this, so the status never says registered while a call or a message
+// is refused for want of one.
+bool on_network(std::int64_t state, std::int64_t reg);
 // Whether it is a roaming registration (roaming, SMS only or CSFB not preferred).
 bool roaming(std::int64_t reg);
 // Why a modem in `state`, registered so (Modem3gpp.RegistrationState),

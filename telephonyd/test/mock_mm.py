@@ -13,6 +13,7 @@ with an error), be busy (a number ending 000) or end a call before it rings
 broadcasts or USSD,
 end a USSD session, change the signal, roam to another country's network,
 register roaming or at home, leave every network's reach and come back,
+hold the modem's state short of registered after the registration,
 take the modem away, bring up a bearer as
 another program would (81voltd's IMS bearer). Log() returns the
 requests telephonyd made, in order, with "terse" and "sync" for the SIGUSR1
@@ -438,6 +439,15 @@ class ModemObj(Obj, CellBroadcastIface):
     def state(self):
         return int(self.props[MODEM]["State"])
 
+    def set(self, iface, **changed):
+        """While the test holds it (Root.HoldRegistered), Modem.State stops
+        short of registered; the rest of the change goes out."""
+        if iface == MODEM and self.root.holding and int(changed.get("State", 0)) >= REGISTERED > self.state():
+            self.root.held = changed.pop("State")
+            if not changed:
+                return
+        super().set(iface, **changed)
+
     @dbus.service.method(MODEM, in_signature="su", out_signature="s")
     def Command(self, cmd, timeout):
         """The AT commands telephonyd sends, answered like a modem behind
@@ -748,6 +758,8 @@ class Root(dbus.service.Object):
         self.debug = False
         self.sim_book = NET["sim_contacts"]
         self.eps = {}  # the LTE attach settings, kept in the modem across its removal
+        self.holding = False  # HoldRegistered
+        self.held = None  # the Modem.State it holds back
         self.add_modem()
 
     def next_id(self):
@@ -807,6 +819,17 @@ class Root(dbus.service.Object):
     @dbus.service.method(CTL, in_signature="su")
     def Slow(self, method, ms):
         slow[str(method)] = int(ms)
+
+    @dbus.service.method(CTL, in_signature="b")
+    def HoldRegistered(self, on):
+        """ModemManager says the registration (Modem3gpp) and the modem's
+        state (Modem) in signals of their own, the state after. Held, the
+        state stops short of registered whatever registers the modem
+        (Enable, Registration, Coverage); let go, it gets there."""
+        self.holding = bool(on)
+        if not on and self.held is not None:
+            held, self.held = self.held, None
+            self.modem.set(MODEM, State=held)
 
     @dbus.service.method(CTL, out_signature="ao")
     def Calls(self):
