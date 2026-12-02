@@ -73,10 +73,13 @@ func TestA11ySettings(t *testing.T) {
 	textBold = false
 	// A settings file from before keeps the defaults.
 	_ = os.WriteFile(c.settingsPath(), []byte(`{"ring_volume": 0.5}`), 0o600)
-	c.loadSettings()
-	if c.settings.A11y != defaultA11y() || c.settings.RingVolume != 0.5 {
-		t.Fatalf("old file: %+v", c.settings.A11y)
-	}
+	_ = c.onLoop(func() error {
+		c.loadSettings()
+		if c.settings.A11y != defaultA11y() || c.settings.RingVolume != 0.5 {
+			t.Errorf("old file: %+v", c.settings.A11y)
+		}
+		return nil
+	})
 }
 
 // The text renderer's high contrast: its text is the black or white
