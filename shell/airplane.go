@@ -62,6 +62,7 @@ type radioShell struct {
 	roamNote string
 	// airplane runs airplane mode's switches one after another.
 	airplane inOrder
+	wifiBoot wifiBoot // wifiboot.go
 }
 
 func (c *Core) radioState() ui.RadioState {

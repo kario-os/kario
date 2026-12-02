@@ -42,6 +42,13 @@ func (c *Core) applyWifiCountry() {
 	if cc == "" || cc == c.locale.wifiCountry {
 		return
 	}
+	if b := &c.radios.wifiBoot; b.holding(c.now()) {
+		if b.held != cc {
+			b.held = cc
+			c.log.Printf("wifi: country %s (%s) waits for the boot's Wi-Fi join", cc, from)
+		}
+		return
+	}
 	if err := w.setCountry(cc); err != nil {
 		c.log.Printf("wifi: country %s (%s): %v", cc, from, err)
 		return

@@ -1253,7 +1253,7 @@ phone-qcom-abslot、phone-qcom-btaddr 和基带无关。
 
 单元测试用照 iwd 3.12 源码写的假 iwd（`shell/radio_iwd_test.go`，报告里的情形是 `Failed, the station getting there anyway`；假 iwd 也像 iwd 那样记着网络的设置，先错再对的几种情形在 `TestIwdConnectAgain`）；自测「Wi-Fi 密码输错再输对」开发机上过了（模拟的 Wi-Fi，不经 iwd），模拟器上走真的 iwd 3.12 也过了（2026-11-28）。
 
-Wi-Fi 的国家（2026-11-30，`shell/wifireg.go`，**未上真机**）：Shell 像安卓那样把手机所在的国家告诉 cfg80211（nl80211 的 `REQ_SET_REG`，同 `iw reg set`）：先看网络的 MCC，再看 SIM 的（没插卡时上一张卡的），再看 SKU 的地区；都没有就不设，交给驱动和内核（猜错会关掉所在国家允许的信道）。设置 › 地区不用：它是语言和格式的，不说手机在哪儿；安卓也是这样，Wi-Fi 的国家看电话网络的 MCC，没有时用出厂（SKU）给的，用户设不了。开机时和网络、SIM 变了时（`applyLocale`）设，国家没变不再设，设不上的下次变了再设。只给 iwd 的电台设，模拟的电台不设（不碰跑测试那台机器的内核）。设了 shell.log 里有一行 `wifi: country CN (network)`（括号里是 `network`、`sim` 或 `sku`），设不上是 `wifi: country CN (network): <错误>`。它是不是 5 GHz 认证超时的原因、板级数据和要取的命令见本节最后「5 GHz 认证超时」。
+Wi-Fi 的国家（2026-11-30，`shell/wifireg.go`，**未上真机**）：Shell 像安卓那样把手机所在的国家告诉 cfg80211（nl80211 的 `REQ_SET_REG`，同 `iw reg set`）：先看网络的 MCC，再看 SIM 的（没插卡时上一张卡的），再看 SKU 的地区；都没有就不设，交给驱动和内核（猜错会关掉所在国家允许的信道）。设置 › 地区不用：它是语言和格式的，不说手机在哪儿；安卓也是这样，Wi-Fi 的国家看电话网络的 MCC，没有时用出厂（SKU）给的，用户设不了。开机时和网络、SIM 变了时（`applyLocale`）设，国家没变不再设，设不上的下次变了再设；开机时等 Shell 看完开机的这一次 Wi-Fi 连接再设（2026-12-01，本节最后「重启以后自己连回」）。只给 iwd 的电台设，模拟的电台不设（不碰跑测试那台机器的内核）。设了 shell.log 里有一行 `wifi: country CN (network)`（括号里是 `network`、`sim` 或 `sku`），设不上是 `wifi: country CN (network): <错误>`。它是不是 5 GHz 认证超时的原因、板级数据和要取的命令见本节最后「5 GHz 认证超时」。
 
 - 跑：用这棵树 2026-11-28 以后构建的整机镜像（§13.5），蓝牙键盘或触摸屏（§14.17）。要一台同时发 2.4 GHz 和 5 GHz 的路由器（报告里是 AX6000）。先在路由器的管理页记下两个频段各自的频道、频宽和安全类型（WPA2-PSK、WPA2/WPA3 混合、只有 WPA3），两个频段是不是同一个名称；同名时在路由器上暂时把两个频段分开命名（或者先关掉一个频段）再做，做完改回来。每一步开始前在 SSH 里 `date` 记下时间。
   1. 2.4 GHz，密码对：设置 › Wi-Fi，选 2.4 GHz 的网络（保存过的先在它上面「忘记」），输对的密码，OK。
@@ -1325,6 +1325,36 @@ Wi-Fi 的国家（2026-11-30，`shell/wifireg.go`，**未上真机**）：Shell 
 - 分不出、照旧的（**未验证**）：照 802.11 的状态机，Confirm 核对不对时接入点也可以不回、直接丢掉，手机重发几次后是「…802.11 认证超时」那句；hostapd 不这样，别家的实现（博通等）回什么没查。SAE 接入点在 Commit 一步就用状态码 1 拒绝（比如 MAC 名单）会被当成密码不对；WPA2/WPA3 混合的接入点手机走了 WPA2、开放系统认证被状态码 1 拒绝也一样。安卓也是这样判：SAE 网络被拒、状态码 1 或 15 就是密码不对（`SupplicantStaIfaceCallbackAidlImpl.java`）。
 - 模拟器上的三个新用例（`shell/selftest.script` 的 net 部分，排在企业 Wi-Fi 后面；接入点是第三个模拟射频上的 hostapd，新的 `wifi-psk-ap`、`wifi-ap-off` 两步；它不发地址，测试网络像企业 Wi-Fi 那样用静态 IPv4）：2.4 GHz WPA2 的「Kario Test_2G」（空格和下划线）、5 GHz WPA2 的「Kario_5G」（像 `AX6000_5G`，36 信道，hostapd 的 `country_code` 是 Shell 设的 Wi-Fi 国家，没设时 US，用完把世界管制域设回去）、2.4 GHz 只有 SAE 的「Kario 咖啡」（中文，文件名是十六进制）：都是先输错，要看到「密码不对」、还在密码页，再改对，要连上。文件名不对时 iwd 读不到 Shell 写的文件，对的密码也连不上（iwd 向代理要密码，被拒），所以连上就说明文件名对。镜像里的 hostapd 是 meta-openembedded（`wrynose`，`phone-qemuarm64.yml` 定的 commit）的 2.11，`CONFIG_SAE=y`；5 GHz 要 initramfs 里的 `regulatory.db`。开发机上跑的是模拟的 Wi-Fi（不分频段和 WPA2/WPA3，只核对用例的按键和等待）。
 - 6T 上（**未上真机**）：上面「跑」的第 5 步就是 WPA3 的；用 2026-12-01 以后构建的镜像，结果照上面「应该」的最后一句。另加一步：在路由器上把 2.4 GHz 网络暂时改名成带空格和中文的（如「Kario 测试」），设置 › Wi-Fi 连上以后 `ls /var/lib/iwd/`，要有一个 `=` 开头、后面是十六进制的 `.psk` 文件，没有和网络同名的文件；在它上面「忘记」以后这个文件没了；做完把名称改回来。记到本节和 §16 新的一节（不写网络名称和十六进制的文件名）。
+
+**重启以后自己连回**（机主用 016 的镜像，2026-12-01，`shell/wifiboot.go`、`shell/wifireg.go`、`shell/sleep.go`；单元测试 ✓，新的自测用例开发机上 ✓，模拟器上**未验证**，**未上真机**）：
+
+机主：保存过 5 GHz 的网络（报告里是 `AX6000_5G`），重启以后手机不连它，在设置里再选一次才连上。报告 016 和以前的报告里没有那样一次开机的 iwd 日志，下面是照代码（iwd 3.12、内核的 ath 驱动、Shell）查的，原因**未验证**：
+
+- 查过、不是的：iwd 的 `main.conf` 只有 `EnableNetworkConfiguration=true` 和 `NameResolvingService=systemd`，没关自动连接；`/var/lib/iwd` 在持久的分区上；Shell 写的 `.psk` 文件里没有 `AutoConnect=`（只有模拟器的测试网络写 `AutoConnect=false`），iwd 默认自动连。开机时 Shell 不关 Wi-Fi：只在飞行模式里 `setEnabled(false)`（`airplaneAtBoot`）；`hotspotAtBoot` 收拾热点时，设备不在接入点模式就什么也不做；`reconnect()`（`Disconnect` 以后 iwd 的自动连接一直关着，到下一次 `Connect` 才开）只在唤醒后租约到期时调；WoWLAN 和省电（`wifisleep.go`）不碰连接。Shell 的服务排在 `iwd.service` 后面。
+- 016 新有的：Shell 一启动就设 Wi-Fi 的国家（上面「Wi-Fi 的国家」，2026-11-30）。网络还没注册时用上一张卡的国家（`sim`），所以每次开机都是在 Shell 启动时设，正是 iwd 开始自动连接的时候（6T 的 wlan0 在 Shell 启动时已经有了，报告 011 的 shell.log）。驱动的 `US` 换成 `CN`，ath10k 要把新的信道表交给固件（`ath10k_reg_notifier`），可能打断正在进行的扫描或者连接。
+- iwd 自动连接失败一次以后：这个接入点进黑名单 60 秒（`blacklist.c`；自动连接跳过黑名单里的接入点，`Network.Connect` 不跳过：`network_bss_select`），定时扫描从 10 秒起翻倍、最多 300 秒；这些定时器走 `CLOCK_MONOTONIC`，手机睡着时不走。Shell 开机 30 秒不按键就关屏，再 30 秒挂起，所以 iwd 的重试多半等到用户点亮屏幕、自己去连的时候。
+- 改了：
+  - Shell 看着开机的这一次连接（`shell/wifiboot.go`，只对 iwd）：等 Wi-Fi 网卡出来（90 秒内）、上电，看 iwd 自己连；网卡出来 40 秒还没连上（那时还在 `connecting` 就再等 15 秒），而保存过的、自动连的网络在范围里时，Shell 像用户那样连 iwd 排在最前的那个（和用户的 Wi-Fi 请求排一个队；`Connect` 不管黑名单）；范围里没有时先叫 iwd 扫描一次（iwd 在自动连接时扫描完会自己去连）再看。飞行模式（没设成在飞行模式里开着 Wi-Fi）、热点开着时不连；看的时候用户在设置里动了 Wi-Fi 就交给用户。
+  - 看完以前国家等着（`wifi: country CN (sim) waits for the boot's Wi-Fi join`），看完再设；手机不睡（睡眠的理由是 `Wi-Fi joining at boot`）。两样都最多 4 分钟。
+  - shell.log 里开机的几行都以 `wifi: at boot:` 开头：第一眼 `wlan0 up 0s after the Shell started: station disconnected; saved: "…"; in range: "…" (saved, -48 dBm), …`；iwd 自己连上了是 `iwd joined "…" by itself 6.5s after wlan0 came up`；Shell 去连时是 `iwd is on no network 40s after wlan0 came up (station disconnected, then connecting "…", then disconnected); "…" (saved, -48 dBm) is in range: joining it`，接着 `iwd's and the kernel's lines of the join:` 下面是这次开机 iwd 和内核关于连接的最后 16 行（MAC 换成 `<mac>`），再是 `joined "…" at the Shell's request …` 或者 `joining "…": <错误>`；不连时说为什么：`… no saved network it joins by itself is in range (saved: …; in range: …)`、`no saved network; nothing to join`、`not joining: airplane mode is on`、`wlan0 is off …`、`no Wi-Fi device …`。
+  - 单元测试（`shell/wifiboot_test.go`，用假 iwd 和照着写的各种情形）：iwd 不连时 Shell 连上并说为什么，iwd 自己连上时 Shell 不插手，国家等到连完才设，开机连接时不睡，飞行模式里不连；旧代码上其中四个失败（不连；`CN` 在站点 `connecting` 时就设了；睡眠没有这个理由；日志里没有这几行）。
+  - 自测「Wi-Fi 重启以后自己连回保存过的网络」（net 部分，新的一步 `wifi-boot`）：连上 `Kario-Test` 以后，模拟器上重启 iwd、把接入点重新起来，再看连没连回；开发机上模拟的 Wi-Fi 断开、不会自己连，Shell 2 秒后替它连。开发机上 ✓（2026-12-01）；模拟器上**未验证**。
+- 没改、要知道的：国家在连上以后才设，ath10k 连着时换信道表会不会断开**未验证**（断开的话 iwd 马上自己重连：内核断开的不进黑名单）；手机睡着时 Wi-Fi 断了，iwd 照样要等它的定时器，这里只管开机这一次；设置里的 Wi-Fi 开关不保存（飞行模式外关掉的 Wi-Fi 重启后又开着），**未改**。
+- 跑（**未上真机**）：用这棵树 2026-12-01 以后构建的整机镜像。先在设置 › Wi-Fi 连上 5 GHz 的网络（报告里的 `AX6000_5G`），确认「已连接」。
+  1. 重启手机，开机以后不碰 Wi-Fi，过 3 分钟 SSH 上手机，取下面一段。
+  2. 再重启一次，这次开机后一出现主屏就按电源键关屏、不再碰，过 3 分钟取。
+  3. 路由器上暂时关掉 5 GHz，重启手机，过 3 分钟取第一条命令的输出，做完把 5 GHz 打开。
+
+  ```
+  grep -e 'wifi: at boot' -e 'wifi: country' -e 'sleep: ' /run/phone/shell.log | head -n 40
+  journalctl -b -u iwd -o short-precise --no-pager | grep -e 'event:' -e 'Error' | head -n 60
+  journalctl -b -k -o short-precise --no-pager | grep -E 'wlan0|ath10k|cfg80211|regulatory|ath: ' | tail -n 60
+  iw dev wlan0 link
+  ```
+
+- 应该：第 1、2 步 `iw dev wlan0 link` 是 `Connected to …`，设置里是「已连接」；shell.log 里有 `wifi: at boot: iwd joined "…" by itself` 或者 `joined "…" at the Shell's request`，`wifi: country CN (sim) waits for the boot's Wi-Fi join` 在前，`wifi: country CN (sim)` 在最后一行 `wifi: at boot:` 以后。是 `at the Shell's request` 时，上面 `iwd's and the kernel's lines of the join` 那几行就是 iwd 自己为什么没连上（`connect-failed`、`authentication with … timed out` 之类），连同 iwd 的 `event:` 行交给机主。第 3 步是 `no saved network it joins by itself is in range`。
+- 记到：本节和 [13](13-prototype.md) §5「Wi-Fi 重启以后自己连回保存过的网络」的「**未上真机**」；每步 `wifi: at boot:` 的几行（网络名称换成 `<网络>`）写进 §16 新的一节，原始日志只交给机主。
+- 不要：把网络名称和 MAC 地址写进文档或交上来的摘要。
 
 ### 14.26 开着机插拔 SIM 卡、两张卡：不重启服务（报告 009 §1；开机时自己认卡报告 009、011 上了真机，开着机插拔卡、两张卡**未上真机**）
 

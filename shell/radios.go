@@ -110,6 +110,10 @@ func (c *Core) startRadios() {
 	c.log.Printf("radios: wifi %s, bluetooth %s", radioName(c.wifi), radioName(c.bt))
 	c.airplaneAtBoot()
 	c.hotspotAtBoot()
+	// The simulated radio boots in the selftest's wifi-boot only.
+	if _, ok := c.wifi.(*iwdRadio); ok {
+		c.wifiAtBoot()
+	}
 }
 
 // useBluez: BlueZ when it runs, except where the simulated radios are
@@ -250,6 +254,9 @@ func (b *broker) dispatchRadios(a *App, m ui.Msg, reply func(any, error)) {
 		}
 	}
 	wifi, blue := c.wifi, c.bt
+	if m.Cap == ui.CapWifiConnect || m.Cap == ui.CapWifiForget || m.Cap == ui.CapWifiSet && w.Enabled != nil {
+		c.radios.wifiBoot.user.Store(true)
+	}
 	switch {
 	case m.Cap == ui.CapWifiSet && w.Enabled != nil:
 		c.airplaneSwitch(m.Cap, *w.Enabled)

@@ -73,6 +73,7 @@ type fakeIwd struct {
 // once. settings is what iwd keeps of its file, while loaded. sae: the
 // access point is WPA3's, and the status it answers a wrong passphrase's
 // SAE Confirm with ("15" hostapd 2.11's, "1" older ones'); "" WPA2.
+// manual: saved, iwd does not join it by itself (AutoConnect=false).
 type fakeNet struct {
 	name, typ, pass string
 	tries           []string
@@ -80,6 +81,7 @@ type fakeNet struct {
 	settings        string
 	loaded          bool
 	sae             string
+	manual          bool
 }
 
 // fakeBSS is the access points' address.
@@ -338,7 +340,8 @@ func (f *fakeIwd) objects() map[dbus.ObjectPath]map[string]map[string]dbus.Varia
 		if _, ok := f.file(n); ok {
 			k := fakeKnown(n)
 			props["KnownNetwork"] = dbus.MakeVariant(k)
-			o[k] = map[string]map[string]dbus.Variant{iwdKnown: {"Name": dbus.MakeVariant(n.name), "Type": dbus.MakeVariant(n.typ)}}
+			o[k] = map[string]map[string]dbus.Variant{iwdKnown: {"Name": dbus.MakeVariant(n.name), "Type": dbus.MakeVariant(n.typ),
+				"AutoConnect": dbus.MakeVariant(!n.manual)}}
 		}
 		o[p] = map[string]map[string]dbus.Variant{iwdNet: props}
 	}

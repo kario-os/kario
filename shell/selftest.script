@@ -8504,6 +8504,29 @@ wifi-forget Kario 咖啡
 wifi-ap-off Kario 咖啡
 key f4
 
+== Wi-Fi 重启以后自己连回保存过的网络（机主用 016 的镜像：重启以后不连保存过的 5 GHz 网络，要再选一次）：连上过的网络，重启以后不用再选，设置里是「已连接」，Shell 的日志说开机时怎么连上的；模拟器上重启 iwd、接入点重新起来，iwd 自己连上，它 40 秒没连上时 Shell 替它连；开发机上模拟的 Wi-Fi 不会自己连，Shell 2 秒后替它连
+require-radios
+require-wifi-ap
+wifi-ap Kario-Test kario-5678
+wifi-join Kario-Test kario-5678
+wifi-boot Kario-Test kario-5678
+key f4
+appstop com.phone.settings
+type /
+type 设置
+key enter
+wait Wi-Fi
+type /
+type Wi-Fi
+key enter
+key enter
+wait Kario-Test
+wait 已连接
+key esc
+wait 已连接「Kario-Test」
+wifi-forget Kario-Test
+key f4
+
 == 按应用流量与只用 Wi-Fi：应用发出的流量按网卡类型记进「设置 › 流量」这个周期的移动数据（防火墙按应用的计数器；模拟器的有线网卡算移动网络）；设成只用 Wi-Fi 后从移动网络发不出去（立即生效，不重启应用），改回来又能发
 require-netfw
 require-mobile-route

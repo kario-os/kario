@@ -262,6 +262,10 @@ var CTSScript string
 //	                        which hands out addresses by DHCP); one already up under that name stays
 //	wifi-join <ssid> <passphrase> [ms]   the phone joins that network (wifi.connect, unless it is on it already) and has an address;
 //	                        failing, it says what the phone's Wi-Fi shows (off, or the station's state and the networks it lists)
+//	wifi-boot <ssid> <passphrase> [ms]   the Wi-Fi as after a reboot, the network saved: on the emulator iwd restarted and
+//	                        wifi-ap's access point put up again, the simulated radio on no network and not joining by itself
+//	                        (the Shell joins it 2 s on); the Shell's boot watch (wifiboot.go) over within ms and the phone on
+//	                        ssid with an address; prints the watch's last line (PHONE-WIFI-BOOT)
 //	require-hotspot sim|iwd skip the case unless the personal hotspot is that kind (iwd: with wpa_supplicant, udhcpc and a radio iwd leaves alone for the device)
 //	hotspot-client <name> <passphrase> [wpa2] [2.4ghz] [refused]   a device joins the personal hotspot (on the emulator: wpa_supplicant
 //	                        on the free radio in a network namespace of its own, then an address from iwd's DHCP server, asking with
@@ -3207,6 +3211,8 @@ func (r *Runner) step(cmd, arg string) error {
 		// As wifi.connect does.
 		r.C.netMoved()
 		fmt.Fprintf(r.Out, "PHONE-WIFI: on %q at %s\n", l.ssid, l.addr)
+	case "wifi-boot":
+		return r.wifiBootStep(arg)
 	case "wifi-forget":
 		if r.C.wifi == nil {
 			return errors.New("wifi-forget: no Wi-Fi")

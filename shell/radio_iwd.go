@@ -487,13 +487,18 @@ func (r *iwdRadio) joinCause(ssid string, start time.Time) (cause error, sae boo
 	return cause, sae
 }
 
-// iwdJournal is the journal's lines of iwd and the kernel since a time.
+// iwdJournal is the journal's lines of iwd and the kernel since a time
+// (the zero time: this boot's).
 func iwdJournal(since time.Time) []string {
 	// The join's error waits for this.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, "journalctl", "--no-pager", "-o", "cat", "--since", fmt.Sprintf("@%d", since.Unix()),
-		"_SYSTEMD_UNIT=iwd.service", "+", "_TRANSPORT=kernel").Output()
+	when := []string{"--since", fmt.Sprintf("@%d", since.Unix())}
+	if since.IsZero() {
+		when = []string{"-b"}
+	}
+	args := append(append([]string{"--no-pager", "-o", "cat"}, when...), "_SYSTEMD_UNIT=iwd.service", "+", "_TRANSPORT=kernel")
+	out, _ := exec.CommandContext(ctx, "journalctl", args...).Output()
 	return strings.Split(strings.TrimSpace(string(out)), "\n")
 }
 

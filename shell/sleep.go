@@ -231,6 +231,8 @@ func (c *Core) nextSleep() (time.Time, string) {
 		return time.Time{}, "NFC reader"
 	case c.sleep.renewing:
 		return time.Time{}, "Wi-Fi lease"
+	case c.radios.wifiBoot.holding(now):
+		return time.Time{}, "Wi-Fi joining at boot"
 	}
 	if a := c.awakeApp(); a != nil {
 		return time.Time{}, "app " + a.M.ID + " awake"
