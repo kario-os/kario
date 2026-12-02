@@ -396,11 +396,12 @@ func TestBumpFrame(t *testing.T) {
 	if err := os.WriteFile(renderer, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	g, err := StartGUI(c, renderer, Device{Width: 480, Height: 640, Scale: 2})
-	if err != nil {
+	dev := Device{Width: 480, Height: 640, Scale: 2}
+	var g *GUI
+	if err := c.onLoop(func() (err error) { g, err = StartGUI(c, renderer, dev); return err }); err != nil {
 		t.Fatal(err)
 	}
-	defer g.Close()
+	t.Cleanup(func() { _ = c.onLoop(func() error { g.Close(); return nil }) })
 	for _, k := range []string{KeyUp, KeyDown, KeyDown, KeyDown} {
 		_ = c.onLoop(func() error {
 			c.Key(Named(k))

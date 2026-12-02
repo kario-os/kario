@@ -250,11 +250,11 @@ func TestDumpAsksTheRendererForItsNumbers(t *testing.T) {
 		t.Fatal(err)
 	}
 	dev, _ := DeviceByID("bar-t9")
-	g, err := StartGUI(c, renderer, dev)
-	if err != nil {
+	var g *GUI
+	if err := c.onLoop(func() (err error) { g, err = StartGUI(c, renderer, dev); return err }); err != nil {
 		t.Fatal(err)
 	}
-	defer g.Close()
+	t.Cleanup(func() { _ = c.onLoop(func() error { g.Close(); return nil }) })
 	var got struct{ Stats string }
 	raw, _ := os.ReadFile(hello)
 	if err := json.Unmarshal(raw, &got); err != nil || got.Stats != filepath.Join(c.cfg.RunDir, PaintStatsFile) || !g.latency {
