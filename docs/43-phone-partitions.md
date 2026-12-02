@@ -381,7 +381,10 @@ Kario 不另写 bootloader（[27](27-usb-typec.md) §4.1），用厂商给的那
 **还没做的**：
 
 - 两个槽都过不了验证时进救援模式，没开机试过（只有宿主机测试）。
-- bootloader 管槽的板子（6T）：initramfs 里没有 `rauc-abl`（它在 kario-bsp 里），装更新那一项说没有安装程序；按键能不能在 initramfs 里读到（6T 的 ABL 自己也认音量下加电源键）要在手机上看（[39](39-oneplus-6t.md) §15.5）；没有状态分区就不计数。
+- bootloader 管槽的板子（6T）：initramfs 里没有 RAUC 和 `rauc-abl`（它在 kario-bsp 里），装更新那一项说没有安装程序；按键能不能在 initramfs 里读到（6T 的 ABL 自己也认音量下加电源键）要在手机上看（[39](39-oneplus-6t.md) §15.5）；没有状态分区就不计数。光把 `rauc-abl` 加进 initramfs 不够，所以先不加（2026-12-01 查的）：
+  - 6T 读不了 U 盘和存储卡：主线设备树里它的 USB 只做设备，也没有卡槽（USB 主机要改的在 [39](39-oneplus-6t.md) §2 键盘那一条），存日志也一样做不了。包得先有路进来：USB 主机，或者从电脑经 USB 设备口送进来（下面「从电脑装更新」那一条，像安卓 recovery 的 `adb sideload`）。
+  - 大小：RAUC 连同它要的 glib、libpcre2、libmount、libffi、zlib，加上 `rauc-abl`、`rauc-conf`，6T 的 initramfs 解开 23.4 → 30.5 MB，压缩后 9.64 → 12.05 MB（多 2.4 MB；解开的 7.0 MB 里 glib 占 5.3 MB）。量法：2026-12-01 构建的 6T A/B initramfs 后面接上这几个包的文件，照构建的 `gzip -9 -n --rsyncable` 压，没有用 bitbake 构建。ramdisk 从 7.2 MB 涨到 9.6 MB 本身就是 A/B 镜像起不来的候选原因之一（[39](39-oneplus-6t.md) §16.20），ABL 有没有上限弄清以前不该再加。
+  - 没有状态分区时 RAUC 的状态：RAUC 的数据目录和 `rauc-abl` 读的 `boot` 都在数据分区的 `/var/lib/slots` 上，救援模式不挂数据分区。要么放在内存里（`phone-abslot --booted <槽> slots` 写一份 `boot`，好的槽取它的 `good=`；写的那个槽在数据分区上的 RAUC 记录要等系统下一次更新才对，`rauc status` 先显示旧的版本，自适应更新复用块以前都重算哈希，不会写错，§3.5），要么改「数据分区只在清除时挂」。要负责人定。
 - 从电脑装更新、把日志交给电脑（经 USB 链路，原来设计的 `kario device rescue-update`、`rescue-logs`）。
 - 界面语言：数据分区不读，Shell 改语言时要另写一份到 `/var/lib/slots/locale`（`lang=<代码>`），Shell 那边还没写，所以现在总是镜像的默认；中文要一个带汉字的控制台字体。
 - 板子文件里配按键；`kario.rescue=1` 和重启原因（bootloader 那边，§8.2）。
@@ -489,7 +492,7 @@ bootloader 一开始就锁着，不放到最后锁：解锁、上锁都清数据
 - 动态分区（`super`）：构建、initramfs、RAUC 做了，**未上真机**，`make yocto-super-test` 2026-11-29 在 QEMU 上通过 ✓（RAUC 往 `super` 里的槽装更新在 QEMU 上没跑过）；刷机脚本还不写 `super`，更新不改逻辑分区的大小（§7.2）。
 - 展锐放在 `misc` 里的槽元数据、关掉验证的空 vbmeta：**未实现**（§5、§3.3）。
 - 量产的 AVB：bootloader 验 vbmeta（用 Kario 的钥匙锁上）、防重放存储里的回滚号、产品的 AVB 密钥和 HSM 签名、有 vbmeta 分区的板子上 RAUC 的 vbmeta 槽、认证里的启动状态：**未实现**；vbmeta 的构建、更新包里的 vbmeta 和 initramfs 的检查在 QEMU 上 ✓（2026-11-29，§7.1）。
-- 救援模式（§8.4）：第一版在 phone-initramfs 里（2026-11-30），宿主机测试 ✓，QEMU 上 ✓（`make yocto-rescue-test`，2026-11-30），**未上真机**；bootloader 管槽的板子上不能装更新（initramfs 里没有 `rauc-abl`）、没有状态分区时不计数，从电脑装和交日志、界面语言、中文字体、板子文件里的按键、`kario.rescue=1` 和重启原因都**未实现**。
+- 救援模式（§8.4）：第一版在 phone-initramfs 里（2026-11-30），宿主机测试 ✓，QEMU 上 ✓（`make yocto-rescue-test`，2026-11-30），**未上真机**；bootloader 管槽的板子上不能装更新（initramfs 里没有 RAUC 和 `rauc-abl`；6T 还读不了 U 盘和存储卡）、没有状态分区时不计数，从电脑装和交日志、界面语言、中文字体、板子文件里的按键、`kario.rescue=1` 和重启原因都**未实现**。
 - 意外关机后数据分区的检查（§8.7）：宿主机测试 ✓、QEMU 的 userdata 布局上测了，**未上真机**；查的时候屏幕黑着、截停以后不一定再查、只读挂上时 Shell 不说是只读的、状态分区不查。
 - Virtual A/B：**未实现**，等低端九宫格 SKU 的存储定下来（§7.3）。
 - 只读取 `persist` 里的校准、`logdump` 一类的崩溃转储、`modem` 分区里的 MBN：**未实现**。

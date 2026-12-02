@@ -2303,12 +2303,12 @@ dd if=/dev/zero of=/dev/disk/by-partlabel/system_a bs=4096 count=1 conv=notrunc,
 
 ### 15.5 救援模式（[43](43-phone-partitions.md) §8.4，**未上真机**）
 
-A/B 布局刷好、15.3 都对了以后做（userdata 布局没有救援模式）。6T 没有状态分区：只有按键这条路，不计数；initramfs 里没有 `rauc-abl`，装更新那一项会说没有安装程序。
+A/B 布局刷好、15.3 都对了以后做（userdata 布局没有救援模式）。6T 没有状态分区：只有按键这条路，不计数。6T 也读不了 U 盘和存储卡：主线设备树里它的 USB 只做设备（§2 键盘那一条），也没有卡槽，所以存日志、装更新在 6T 上都做不了。initramfs 里也没有 RAUC 和 `rauc-abl`：加上它们 ramdisk 压缩后多 2.4 MB，读得了 U 盘以前不加（[43](43-phone-partitions.md) §8.4）。
 
 1. 关机，同时按住音量下和电源键开机。6T 的 ABL 自己也认这一对键（进 recovery）：先看 ABL 是照常启动 Kario 的 `boot`、还是停在它自己的画面上；照常启动时，松开以前 initramfs 能不能读到两个键（内核日志里 `phone-rescue: rescue keys volumedown+power: held`；读不到时看 `no device reports …`：音量键和电源键是哪两个输入设备、initramfs 里有没有它们的驱动）。按多久才进，记下来。
 2. 画面：VT 上的英文（中文的界面也是英文），1080 像素宽时字是 16×32 的；音量键上下移动、电源键选；1 分钟不按键熄屏，按键亮回来。
 3. 看日志：能翻到 pstore 里上一次开机的内核日志（先热重启一次）。
-4. 存日志：插一个 vfat 的 U 盘（USB-C 转接头），选「存日志」：U 盘上多一个 `kario-rescue-<时间>/`，原有的文件不变；拔下来在电脑上看 `kernel.txt`、`slots.txt`。手机自己的分区不出现在列表里。
+4. 存日志和装更新（6T 读不了 U 盘，这里只看它们怎么说做不了）：选「存日志」，约 10 秒后是「No USB storage or SD card」，回到菜单；手机自己的分区不当成 U 盘，什么也不写。选「从 U 盘或存储卡装更新」：马上是「Updates cannot be installed here」，不等 U 盘。6T 的 USB 能当主机以后（§2 键盘那一条列的改动）再插 vfat 的 U 盘（USB-C 转接头）存日志：U 盘上多一个 `kario-rescue-<时间>/`，原有的文件不变；拔下来在电脑上看 `kernel.txt`、`slots.txt`。
 5. 清除数据：先选「取消」，数据还在；再选清除、确认：重启以后像第一次开机，`/var/lib/slots/antitheft.json` 还在、防盗锁锁着（[31](31-lock-and-biometrics.md) §11.2），设备的钥匙还在（`/var/lib/phone/keystore/device.key`）。
 6. 什么都不按 10 分钟：关机。
 
