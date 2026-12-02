@@ -1212,6 +1212,8 @@
   "The system stopped responding": "El sistema dejó de responder",
   "The system restarted after a crash": "El sistema se reinició tras un fallo",
   "The screen's renderer crashed": "El renderizador de la pantalla falló",
+  "The phone froze and restarted": "El teléfono se bloqueó y se reinició",
+  "The phone restarted after a kernel crash": "El teléfono se reinició tras un fallo del kernel",
   "“%s” stopped responding": "«%s» dejó de responder",
   "“%s” crashed": "«%s» falló",
   "A problem report is kept on the phone, nothing is sent. Save it to Files (a computer you trust gets it over USB) or share it.": "Se guardó un informe del problema en el teléfono; no se envió nada. Guárdalo en Archivos (un ordenador de confianza lo obtiene por USB) o compártelo.",

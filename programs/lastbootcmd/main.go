@@ -5,7 +5,9 @@
 // shell-stopped each time the Shell stops.
 //
 //	phone-lastboot boot           the boot before's reason, its pstore files kept
-//	                              in <state>/crashes/<its boot id>/, pstore emptied
+//	                              in <state>/crashes/<its boot id>/, pstore emptied;
+//	                              the lockup detectors' panics off without a pstore
+//	                              backend
 //	phone-lastboot shutdown       this boot ended as it should
 //	phone-lastboot shell-stopped  the Shell's stop that systemd took for a failure
 //	                              ($SERVICE_RESULT ...) kept in <state>/crashes/shell.json
@@ -49,6 +51,7 @@ func run(args []string, out io.Writer, p lastboot.Paths) int {
 	}
 	switch cmd {
 	case "boot":
+		lastboot.GuardPanics(p, say)
 		r, err := lastboot.Collect(p, time.Now(), say)
 		if err != nil {
 			say("%v", err)
@@ -96,6 +99,9 @@ func run(args []string, out io.Writer, p lastboot.Paths) int {
 		}
 		fmt.Fprintf(out, "this boot: %s, shut down: %v\n", r.Boot, r.Clean)
 		fmt.Fprintf(out, "last restart: %s%s (boot %s, read %s)\n", r.Last.Reason, summary(r.Last), orUnknown(r.Last.Boot), r.Last.Found.Format(time.RFC3339))
+		for _, f := range r.Last.Trace {
+			fmt.Fprintf(out, "  %s\n", f)
+		}
 		for _, s := range lastboot.ReadShellStops(p.State) {
 			fmt.Fprintf(out, "shell stopped: %s (%s %s) at %s, boot %s\n", s.Result, s.Code, s.Status, s.Time.Format(time.RFC3339), s.Boot)
 		}

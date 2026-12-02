@@ -2214,6 +2214,30 @@ systemctl daemon-reload && systemctl restart phone-display
 - 记到：本节（日期、镜像、每步的数）；[28](28-battery.md) §12 的「**未上真机**」换成结果，「和内核的分工」「高温充电」两段按看到的改；中文和英文一起改。
 - 不要：往 `cpu*`、`gpu*`、`cluster*` 的 `emul_temp` 写 110000 以上（内核的临界点，马上关机，没有提示）；做完不写 `echo 0` 把 `emul_temp` 留着；用吹风机、太阳晒给手机加热；在自测跑着时做。
 
+### 14.62 内核卡死时留下记录：soft lockup、hard lockup、hung task（整机；**未上真机**）
+
+6T 的内核照 Nura 的配置，原来没有 soft lockup、hard lockup 和 hung task 的检测：内核卡死时什么也不写，pstore 里没有记录，「上次重启」最多说「看门狗复位」。kario-bsp 的补丁（`phone-fajita.cfg` 和 `tests/lockup-test.py`，2026-12-01；kario-bsp 下一次发布、`phone-fajita.yml` 钉住它以后才进镜像）打开三种检测：
+
+- soft lockup：一个 CPU 在内核里 20 秒没让出（`watchdog_thresh` 10 的两倍），打出 `BUG: soft lockup - CPU#4 stuck for 23s! [modprobe:611]` 和调用栈，然后 panic（`CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=1`）。
+- hard lockup：Nura 的配置没有 pseudo-NMI，所以是 buddy 那种：每个 CPU 在自己的定时器里查前一个 CPU 的定时器中断还在不在走，连续 3 次（约 12 秒）没走就打出 `CPU3: Watchdog detected hard LOCKUP on cpu 4`，然后 panic（`CONFIG_BOOTPARAM_HARDLOCKUP_PANIC=y`）。没有 NMI，卡住的那个 CPU 不回答，它的调用栈拿不到。
+- hung task：一个任务在 D 状态（不可中断地等）120 秒，打出 `INFO: task … blocked for more than 120 seconds.` 和调用栈，只警告（`CONFIG_BOOTPARAM_HUNG_TASK_PANIC=0`）：往慢的 U 盘回写、卸载它（USB 主机，[27](27-usb-typec.md)）就能这样等两分钟，那不是卡死，重启会丢掉正在拷的东西。
+
+panic 以后 ramoops 存下记录，5 秒后热重启（`CONFIG_PANIC_TIMEOUT=5`，§14.52）。下一次开机 phone-lastboot 判为「看门狗复位」，设置 › 关于手机 › 上次重启下面一行是检测器自己那一行（以前是 `Kernel panic - not syncing: softlockup: hung tasks`），调用栈存进记录（`phone-lastboot show` 列出），Shell 留一份问题报告「手机卡死后已重启」（§14.51；普通的 panic 是「内核崩溃后手机已重启」），一次启动只一份。只警告过、随后被长按或硬件看门狗复位（保住了内存）的，phone-lastboot 从控制台里找检测器那一行，同样有这一行和报告（[17](17-app-sandbox.md) §5.2）。只在 pstore 留得住记录的地方 panic：phone-lastboot 每次开机看 `/sys/module/pstore/parameters/backend`，没有后端（ramoops 没起来）就把 `softlockup_panic`、`hardlockup_panic`、`hung_task_panic` 写回 0，只警告。`test_lockup` 是内核的测试模块（只有 root 加载得了，加载时做完就失败退出，不留在内核里），用来在手机上让三种检测各发生一次。
+
+耗电（推断，**未验证**）：唯一的定时器是每个 CPU 一个 hrtimer，每 4 秒一次（`watchdog_thresh` 的两倍除以 5），空闲的核也被它叫醒：醒着时 8 个核一共每秒 2 次；挂起（s2idle）时时钟冻住，一次也不响。8 个核的定时器开机时一起起，相位一直一样，大概是每 4 秒整簇醒一次。hard lockup 的检查就在这个定时器里，没有自己的定时器、perf 事件或中断；khungtaskd 120 秒醒一次。对比：醒着时 PID 1 每 15 秒喂一次硬件看门狗（[28](28-battery.md) §7）；开发机上照设备的跑法量，Kario 的服务熄屏醒着时一共每秒醒约 9 次（[28](28-battery.md) §3）。熄屏的手机大多在挂起里，醒着的是每 15 分钟维护唤醒的 10–15 秒和来事的时候，所以一夜多出来的很少；亮屏时屏幕和渲染器的耗电大得多。
+
+- 跑（整机：这棵树合并这项、又钉住带这个补丁的 kario-bsp 以后构建的镜像；`ssh root@172.16.42.1`；线可以插着）：
+  1. 开着什么：`sysctl kernel.watchdog kernel.nmi_watchdog kernel.watchdog_thresh kernel.softlockup_panic kernel.hardlockup_panic kernel.hung_task_timeout_secs kernel.hung_task_panic`；`cat /sys/module/pstore/parameters/backend`；`journalctl -b -u phone-lastboot --no-pager | grep lockup`；`modinfo -n test_lockup`。
+  2. 耗电：屏幕亮着、不动它（或者熄屏但插着线，`phone-bringup-awake` 不让它睡），`grep arch_timer /proc/interrupts` 隔 60 秒读两次；`sysctl kernel.watchdog=0`，再读 60 秒；`sysctl kernel.watchdog=1`。
+  3. hung task（只警告）：`sysctl kernel.hung_task_timeout_secs=20; modprobe test_lockup time_secs=60 state=D &`，45 秒后 `dmesg | grep -A12 'blocked for more than'`；等 modprobe 结束（它报 `Resource temporarily unavailable`），`sysctl kernel.hung_task_timeout_secs=120`。
+  4. soft lockup：`sync; modprobe test_lockup time_secs=40 disable_preempt=1`。屏幕和按键停住，20 多秒后 panic，再 5 秒手机自己重启。起来以后：设置 › 关于手机 › 上次重启和它下面那一行；`phone-lastboot show`；通知中心；设置 › 更多设置 › 开发者选项 › 问题报告。然后重启一次 Shell（`systemctl restart phone-display`），再看问题报告。
+  5. hard lockup：`sync; modprobe test_lockup time_secs=60 disable_irq=1`，然后同第 4 步的检查。
+  6. 取回：`$W collect`（`W` 照 §13.5）。
+- 应该：第 1 步是 `1 1 10 1 1 120 0`，后端是 `ramoops`，journal 有 `lockup detectors: softlockup_panic, hardlockup_panic on, pstore's ramoops keeps the panic`，`modinfo` 给出 `test_lockup.ko` 的路径。第 2 步关掉以后每个核的 `arch_timer` 每分钟少约 15 次。第 3 步有 `INFO: task modprobe:… blocked for more than 20 seconds.`、`state:D` 和带 `test_lockup` 的调用栈，手机照常、不重启。第 4 步上次重启是「看门狗复位」，下面一行 `BUG: soft lockup - CPU#… stuck for …s! [modprobe:…]`，`phone-lastboot show` 在它下面列出带 `test_lockup+` 的几帧；通知中心有「设置 · 手机卡死后已重启」，报告的原因是那一行、日志是那几帧；重启 Shell 以后还是这一份，不多一份。第 5 步下面一行 `CPU…: Watchdog detected hard LOCKUP on cpu …`，报告没有调用栈（没有 NMI）。第 6 步 `reports/` 里有这两份。
+- 改不改：第 1 步 `softlockup_panic` 是 0、journal 说 `no pstore backend`：ramoops 没起来，照 §14.52 查 `dmesg | grep -i ramoops`。第 4、5 步过了一分钟手机还停着：检测没起作用（第 1 步的 `nmi_watchdog`、`watchdog`）或 panic 以后没复位（同 §14.52 第 2 步的改不改），按住电源键，看上次重启说什么。自己重启了却是「断电」：复位丢了 ramoops（§14.52）。是「看门狗复位」但下面一行是 `Kernel panic - not syncing: softlockup: hung tasks`：panic 的记录（Nura 的 `CONFIG_PSTORE_DEFAULT_KMSG_BYTES=10240`，只留日志的最后 10 KiB）和控制台里都没有检测器那一行，把 `ls -l /var/lib/phone/crashes/*/` 和那次的 `dmesg-ramoops-*` 交给机主。第 2 步每个核少得远不止 15 次，或者亮屏时整机的电流明显不同：记下数字。
+- 记到：本节（日期、镜像、每步看到什么和数字）；[17](17-app-sandbox.md) §5.2、[40](40-testing.md) §13、[28](28-battery.md) §7 的「**未上真机**」换成结果；中文和英文一起改。
+- 不要：通话中、系统更新安装时、自测跑着的时候做第 4、5 步（先 `sync`）；第 3 步以后留着 20 秒的 `hung_task_timeout_secs`。
+
 ## 15. A/B 布局：上手机之前要查的
 
 > 给连着这台 6T 的电脑上的人或 agent。A/B 布局（[43](43-phone-partitions.md)：根文件系统在 `system_a`、`system_b`，经 dm-verity 只读；数据在 userdata；RAUC 更新，ABL 管槽）的脚本和逻辑在电脑上测过，镜像 2026-11-24 起构建过多次，最近 2026-11-29（img-011 的 trial-ab，§4、§11），都没开过机，整个**未上真机**；15.2 在 2026-11-29 走过一次，没成（报告 011，§9）。2026-11-30 img-015 照当时的脚本刷进了两个槽，没起来，ABL 把两个槽的次数都用完，停在 fastboot（报告 015，§16.20）；脚本从此只写一个槽，另一个槽留着起得来的系统给 ABL 退回（15.3）。下面 15.1、15.2 都对了以前不要用 `--layout ab` 刷这台手机，默认的 userdata 布局照旧能用。先走完 §13 的第 1–9 步（备份），结果照 §14.1 记，不要做的照 §14.1。

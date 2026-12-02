@@ -16,14 +16,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kario-os/kario/hal/lastboot"
 	"github.com/kario-os/kario/statefile"
 	"github.com/kario-os/kario/ui"
 )
 
 // Problem reports (docs/40-testing.md §13): when an app, the Shell or its
-// renderer crashes or stops answering, the Shell keeps a short report a
-// user or a tester can pass on: what, when, the system's version and a few
-// lines of log. The lines are the system's own log with numbers,
+// renderer crashes or stops answering, or the kernel's panic or lockup
+// ended the boot before, the Shell keeps a short report a user or a
+// tester can pass on: what, when, the system's version and a few lines of
+// log. The lines are the system's own log with numbers,
 // addresses, links and quoted text taken out; of an app's own log (an app
 // may print what the user wrote) only the lines that say where in its code
 // it was (stack frames) go in. Each report is a file of its own in the
@@ -38,8 +40,11 @@ const (
 	reportsDir = "reports"
 	// shellCrashFile (in reportsDir): the Go runtime writes the Shell's
 	// last words there as well (debug.SetCrashOutput).
-	shellCrashFile  = "shell-crash.txt"
-	notifiedFile    = "notified"
+	shellCrashFile = "shell-crash.txt"
+	notifiedFile   = "notified"
+	// lastBootFile: the boot whose phone-lastboot record has had its
+	// report, so a restarted Shell does not report it again.
+	lastBootFile    = "lastboot"
 	maxReports      = 30
 	reportLines     = 20
 	reportLineRunes = 200
@@ -54,6 +59,7 @@ const (
 	reportApp      = "app"
 	reportShell    = "shell"
 	reportRenderer = "renderer"
+	reportKernel   = "kernel"
 )
 
 // A Report is one problem, as kept and as the kit collects it.
@@ -67,8 +73,8 @@ type Report struct {
 	Last  time.Time `json:"last,omitempty"`
 	Count int       `json:"count"`
 	// Kind is reportCrash or reportHang; Who what it happened to
-	// (reportApp, reportShell, reportRenderer), Name which one (the app's
-	// ID, the renderer's program), Label its name as shown.
+	// (reportApp, reportShell, reportRenderer, reportKernel), Name which
+	// one (the app's ID, the renderer's program), Label its name as shown.
 	Kind       string   `json:"kind"`
 	Who        string   `json:"who"`
 	Name       string   `json:"name"`
@@ -314,6 +320,10 @@ func (c *Core) reportTitle(r *Report) string {
 		return tr.T("The system stopped responding")
 	case r.Who == reportShell:
 		return tr.T("The system restarted after a crash")
+	case r.Who == reportKernel && r.Kind == reportHang:
+		return tr.T("The phone froze and restarted")
+	case r.Who == reportKernel:
+		return tr.T("The phone restarted after a kernel crash")
 	case r.Who == reportRenderer:
 		return tr.T("The screen's renderer crashed")
 	case r.Kind == reportHang:
@@ -657,7 +667,8 @@ func logTail(path string, n int) []string {
 // KeepCrashOutput has the Go runtime write the Shell's last words (an
 // unhandled panic, a fatal error, the abort of systemd's watchdog) into
 // the reports' directory as well as to stderr; what the previous Shell
-// left there becomes a report. Once, before the loop runs.
+// left there becomes a report, and so does a kernel panic or lockup that
+// ended the boot before. Once, before the loop runs.
 func (c *Core) KeepCrashOutput() {
 	dir := c.reportDir()
 	path := filepath.Join(dir, shellCrashFile)
@@ -689,7 +700,48 @@ func (c *Core) KeepCrashOutput() {
 		}
 		c.report(r)
 	}
+	c.reportLastBoot()
 	c.reportsAtStart()
+}
+
+// reportLastBoot reports how the boot before ended where the kernel says
+// why (phone-lastboot's record, hal/lastboot): a panic, or a lockup
+// detector's panic or warning; once a boot. A reset that kept the RAM
+// without a detector's line is not reported: it may be the user's long
+// press.
+func (c *Core) reportLastBoot() {
+	if c.cfg.StateDir == "" {
+		return
+	}
+	rec, ok := lastboot.Read(c.cfg.StateDir)
+	if !ok {
+		return
+	}
+	last := rec.Last
+	var kind string
+	switch {
+	case last.Reason == lastboot.Panic:
+		kind = reportCrash
+	case last.Reason == lastboot.Watchdog && last.Summary != "":
+		kind = reportHang
+	default:
+		return
+	}
+	if raw, _ := os.ReadFile(filepath.Join(c.reportDir(), lastBootFile)); strings.TrimSpace(string(raw)) == rec.Boot {
+		return
+	}
+	var lines []string
+	for _, f := range last.Trace {
+		lines = append(lines, scrub(f))
+	}
+	c.report(Report{Time: last.Found.In(c.zone()), Kind: kind, Who: reportKernel, Name: "linux",
+		Reason: scrub(firstNonEmpty(last.Summary, "Kernel panic")), Log: lines})
+	mark := []byte(rec.Boot + "\n")
+	c.onDisk(func(dir string) {
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			c.reportWritten(statefile.Write(filepath.Join(dir, lastBootFile), mark, 0o600))
+		}
+	})
 }
 
 // runLog is the last n lines of a log in the run directory, scrubbed.

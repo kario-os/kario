@@ -159,3 +159,43 @@ func TestShellStoppedDoesNotWait(t *testing.T) {
 		t.Fatalf("took %s", took)
 	}
 }
+
+// boot turns the lockup detectors' panics off where pstore has no backend;
+// show lists the frames under a detector's line.
+func TestBootGuardsLockupPanics(t *testing.T) {
+	d := t.TempDir()
+	p := lastboot.Paths{Pstore: filepath.Join(d, "pstore"), State: filepath.Join(d, "state"), BootID: filepath.Join(d, "boot_id"),
+		Sysctl: filepath.Join(d, "sys"), Backend: filepath.Join(d, "backend")}
+	for _, dir := range []string{p.Pstore, p.Sysctl} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(path, s string) {
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(p.BootID, "b1\n")
+	write(p.Backend, "(null)\n")
+	write(filepath.Join(p.Sysctl, "softlockup_panic"), "1\n")
+	var out bytes.Buffer
+	if run([]string{"boot"}, &out, p) != 0 || !strings.Contains(out.String(), "no pstore backend, softlockup_panic set to 0") {
+		t.Fatalf("boot: %s", out.String())
+	}
+	if raw, _ := os.ReadFile(filepath.Join(p.Sysctl, "softlockup_panic")); string(raw) != "0\n" {
+		t.Fatalf("softlockup_panic %q", raw)
+	}
+	write(p.BootID, "b2\n")
+	write(filepath.Join(p.Pstore, "console-ramoops-0"), "[ 842.1] INFO: task modprobe:702 blocked for more than 20 seconds.\n[ 842.2] Call trace:\n[ 842.3]  __switch_to+0xf0/0x158 (T)\n[ 842.4]  schedule+0x34/0x110\n")
+	out.Reset()
+	if run([]string{"boot"}, &out, p) != 0 {
+		t.Fatalf("boot: %s", out.String())
+	}
+	out.Reset()
+	if run([]string{"show"}, &out, p) != 0 ||
+		!strings.Contains(out.String(), "last restart: watchdog (INFO: task modprobe:702 blocked for more than 20 seconds.)") ||
+		!strings.Contains(out.String(), "\n  __switch_to+0xf0/0x158 (T)\n  schedule+0x34/0x110\n") {
+		t.Fatalf("show: %s", out.String())
+	}
+}

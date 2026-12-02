@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,5 +57,75 @@ func TestSettingsLastRestart(t *testing.T) {
 	got := get()
 	if got["reason"] != lastboot.Panic || got["summary"] != "Kernel panic - not syncing: sysrq triggered crash" || got["boot"] != "b1" {
 		t.Fatalf("last_restart: %v", got)
+	}
+}
+
+// A kernel panic or a lockup detector that ended the boot before is a
+// problem report of the Shell's first start in the next boot (not of a
+// restarted Shell's); a clean end or a reset without a detector's line is
+// not.
+func TestReportOfTheKernelEndingTheBootBefore(t *testing.T) {
+	dir := t.TempDir()
+	c := reportsCore(t, dir)
+	p := lastboot.Paths{Pstore: filepath.Join(dir, "pstore"), State: c.cfg.StateDir, BootID: filepath.Join(dir, "boot_id")}
+	if err := os.MkdirAll(p.Pstore, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	boot := func(id string, pstore map[string]string) {
+		t.Helper()
+		_ = os.WriteFile(p.BootID, []byte(id+"\n"), 0o644)
+		for n, body := range pstore {
+			_ = os.WriteFile(filepath.Join(p.Pstore, n), []byte(body), 0o444)
+		}
+		if _, err := lastboot.Collect(p, time.Now(), t.Logf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shell := func() *Core {
+		c.reports.w.flush(5 * time.Second)
+		c = reportsCore(t, dir)
+		c.KeepCrashOutput()
+		return c
+	}
+	boot("b1", nil)
+	if reps := shell().Reports(); len(reps) != 0 {
+		t.Fatalf("first boot: %+v", reps)
+	}
+	boot("b2", map[string]string{"dmesg-ramoops-0": "Panic#1 Part1\n<0>[  236.081010] watchdog: BUG: soft lockup - CPU#4 stuck for 23s! [modprobe:611]\n" +
+		"<4>[  236.081350] Call trace:\n<4>[  236.081353]  __delay+0x48/0x60 (P)\n<4>[  236.081370]  test_lockup+0x1d0/0x320 [test_lockup]\n" +
+		"<0>[  236.081487] Kernel panic - not syncing: softlockup: hung tasks\n"})
+	reps := shell().Reports()
+	if len(reps) != 1 {
+		t.Fatalf("after the lockup: %+v", reps)
+	}
+	r := reps[0]
+	if r.Kind != reportHang || r.Who != reportKernel || r.Reason != "BUG: soft lockup - CPU#4 stuck for 23s! [modprobe:611]" ||
+		strings.Join(r.Log, "\n") != "__delay+0x48/0x60 (P)\ntest_lockup+0x1d0/0x320 [test_lockup]" {
+		t.Fatalf("report %+v", r)
+	}
+	if n := c.reportsNotif(); n == nil || n.n.Title != tr.T("The phone froze and restarted") || c.banner != nil {
+		t.Fatalf("notification %+v, banner %v", n, c.banner)
+	}
+	if reps := shell().Reports(); len(reps) != 1 || reps[0].Count != 1 || c.reportsNotif() != nil {
+		t.Fatalf("a restarted Shell: %+v, notification %v", reps, c.reportsNotif())
+	}
+	boot("b3", map[string]string{"dmesg-ramoops-0": "Panic#1 Part1\n<0>[ 57.4] Kernel panic - not syncing: sysrq triggered crash\n"})
+	reps = shell().Reports()
+	if len(reps) != 2 || reps[1].Kind != reportCrash || reps[1].Who != reportKernel || reps[1].Reason != "Kernel panic - not syncing: sysrq triggered crash" {
+		t.Fatalf("after the panic: %+v", reps)
+	}
+	if n := c.reportsNotif(); n == nil || n.n.Title != tr.T("The phone restarted after a kernel crash") {
+		t.Fatalf("notification %+v", n)
+	}
+	if name, raw := reportText([]*Report{&reps[1]}); !strings.Contains(string(raw), "What:    crash of kernel linux\n") || !strings.Contains(name, "-kernel-crash.txt") {
+		t.Fatalf("saved as %s:\n%s", name, raw)
+	}
+	if err := lastboot.MarkClean(p); err != nil {
+		t.Fatal(err)
+	}
+	boot("b4", map[string]string{"console-ramoops-0": "[ 1.0] INFO: task modprobe:702 blocked for more than 20 seconds.\n"})
+	boot("b5", map[string]string{"console-ramoops-0": "[ 1.0] systemd[1]: Started phone-display.service.\n"})
+	if reps := shell().Reports(); len(reps) != 2 {
+		t.Fatalf("a clean end, then a reset without a detector: %+v", reps)
 	}
 }

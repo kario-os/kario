@@ -1212,6 +1212,8 @@
   "The system stopped responding": "系统停止响应",
   "The system restarted after a crash": "系统崩溃后已重启",
   "The screen's renderer crashed": "屏幕的渲染器崩溃了",
+  "The phone froze and restarted": "手机卡死后已重启",
+  "The phone restarted after a kernel crash": "内核崩溃后手机已重启",
   "“%s” stopped responding": "「%s」停止响应",
   "“%s” crashed": "「%s」崩溃了",
   "A problem report is kept on the phone, nothing is sent. Save it to Files (a computer you trust gets it over USB) or share it.": "问题报告留在手机上，什么都没有发出去。可以存到「文件」（你信任的电脑经 USB 取得到）或分享出去。",

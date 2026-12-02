@@ -800,13 +800,14 @@ mediad 打开视频迟迟不回答（2026-11-30，开发机）：
 | 渲染器崩溃：渲染器自己结束（不是 Shell 为换语言让它退出） | 看门狗起新的渲染器之前（`shell/watchdog.go`），至多等 0.5 秒旧进程的退出状态（以前没人等它） | 退出状态（`signal: segmentation fault`、`exit status 1`） | 渲染器日志（`gui.log`）的最后 20 行，过滤过 |
 | Shell 卡住：事件循环 5 秒没转 | 循环的看门狗（另一个 goroutine，`shell/loopwatch.go`）当场写文件，不经过卡住的循环；循环再转起来时列出、通知；一直没转起来（systemd 的 `WatchdogSec`，60 秒后结束它）就由 systemd 拉起的下一个 Shell 开机时列出、通知 | `the loop has not turned for 5s` | 卡了多久、卡在哪（看门狗读到的循环那个 goroutine 的调用），加上 Shell 日志 19 行 |
 | Shell 崩溃：没接住的 panic、fatal error、systemd 看门狗的 SIGABRT | Go 运行时把临终的输出也写进 `reports/shell-crash.txt`（`debug.SetCrashOutput`，`KeepCrashOutput`）；下一个 Shell 开机时把它变成报告，时间是那个文件最后写的时间 | 输出里第一行 `panic: …`、`fatal error: …` 或 `SIGABRT: …`，过滤过 | 输出里像调用栈的行 |
+| 内核结束了上一次启动：panic，或者卡死检测器（soft lockup、hard lockup 的 panic；hung task 等的警告之后保住了内存的复位，[17](17-app-sandbox.md) §5.2，2026-12-01） | 下一次开机 Shell 第一次起来时，照 phone-lastboot 的记录（`crashes/boot.json`）；`reports/lastboot` 记着报过的那次启动，Shell 重启不再报。正常关机、断电、没有检测器那一行的复位（可能是用户长按）不报 | 检测器那一行（`BUG: soft lockup - CPU#4 stuck for 23s! [modprobe:611]`）或 panic 那一行，过滤过 | 那一行下面的调用栈（至多 16 帧），过滤过 |
 | 系统服务崩溃、卡住 | **未实现**（§13.6） | | |
 
 系统结束的不算，和崩溃记录一样：低内存清理、超过内存上限、用户在「没有响应」里关掉的、卸载、Shell 关机时结束的。
 
 ### 13.2 一份报告里有什么、没有什么
 
-- 有：什么事（`crash` 还是 `hang`；`app`、`shell` 还是 `renderer`；应用的 ID、名字和版本）、什么时候、系统版本、SKU、内核版本、原因（一行，至多 200 字）、日志（至多 20 行，每行至多 200 字）。同一件事（同一个应用、同样的原因）一小时内再发生，算在原来那一份上：次数和最后一次的时间，日志换成最新一次的。
+- 有：什么事（`crash` 还是 `hang`；`app`、`shell`、`renderer` 还是 `kernel`；应用的 ID、名字和版本）、什么时候、系统版本、SKU、内核版本、原因（一行，至多 200 字）、日志（至多 20 行，每行至多 200 字）。同一件事（同一个应用、同样的原因）一小时内再发生，算在原来那一份上：次数和最后一次的时间，日志换成最新一次的。
 - 应用自己的日志只留像调用栈的行（`panic:`、`goroutine N [`、`\t文件:行`、`at …`、`包.函数(…)`），Go 帧的参数换成 `(…)`：应用可能把用户写的东西打进日志，栈帧只说代码停在哪里。
 - 系统的日志（Shell、渲染器的）逐行过滤：邮件地址、链接、IP 和 MAC 地址、引号里的文字（用户起的名字、网络名、对方的名字）、7 位以上的数字（电话号码、IMEI、卡号）换成 `<email>`、`<link>`、`<address>`、`"…"`、`<number>`；日期和 `0x` 开头的地址留着（看得出时间、代码在哪）。
 - 没有：设备的序列号、IMEI、账号、联系人、短信和聊天、位置、截屏、用户的文件。
@@ -815,7 +816,7 @@ mediad 打开视频迟迟不回答（2026-11-30，开发机）：
 ### 13.3 存在哪、用户看到什么
 
 - 存：状态目录的 `reports/`（整机上 `/var/lib/phone/reports/`），一份一个 `<编号>.json`（编号是毫秒时间；权限 0600），至多 30 份，多了删最旧的；`notified` 记通知过的最新一份，`shell-crash.txt` 是 Go 运行时写的 Shell 的临终输出。文件在循环之外按顺序写（fsync 不占循环，和崩溃记录一样），Shell 停下时至多等 2 秒写完。一份一个文件，卡住的循环的看门狗、崩溃后的下一个 Shell 才写得了自己的那份。
-- 通知：以「设置」的名义，安静：没有横幅、不响、不振、不亮屏。出了的事已经出了，不用用户马上做什么；一次崩溃不该把熄着的屏点亮、多耗电。标题是「「计算器」崩溃了」「「计算器」停止响应」「系统停止响应」「系统崩溃后已重启」「屏幕的渲染器崩溃了」；通知还在时又来一份，同一条通知改成「2 份问题报告」，正文列前三个；同一件事再发生只更新这一条。两个动作对通知里列着的全部：「存到文件」（u）、「分享」（s）；点开是设置里的问题报告。Shell 崩溃或卡死后，下一个 Shell 开机时补这条通知（`notified` 以后的都算）。
+- 通知：以「设置」的名义，安静：没有横幅、不响、不振、不亮屏。出了的事已经出了，不用用户马上做什么；一次崩溃不该把熄着的屏点亮、多耗电。标题是「「计算器」崩溃了」「「计算器」停止响应」「系统停止响应」「系统崩溃后已重启」「屏幕的渲染器崩溃了」「手机卡死后已重启」「内核崩溃后手机已重启」；通知还在时又来一份，同一条通知改成「2 份问题报告」，正文列前三个；同一件事再发生只更新这一条。两个动作对通知里列着的全部：「存到文件」（u）、「分享」（s）；点开是设置里的问题报告。Shell 崩溃或卡死后，下一个 Shell 开机时补这条通知（`notified` 以后的都算）。
 - 存到文件：一个英文的文本文件，`kario-report-20261130-104500-app-crash.txt`（几份一起存是 `kario-reports-….txt`），放进「文件」；信任的电脑经 USB 取得到（文件夹共享或 MTP，[27](27-usb-typec.md) §3）。英文，因为是给系统的开发者看的。直接存进插在手机上的 U 盘 Kario 还没有（USB 大容量存储，[27](27-usb-typec.md)），所以「存到 USB」做成存到「文件」。同一份存过、文件还在，不再存一份。
 - 分享：先存到文件，给「设置」这个文件的权限，再打开分享面板（`share` 的 `file`，[22](22-developer-api.md)），用户选给哪个应用（邮件、鸿雁……）。去处是用户自己选的，系统不替他发。
 - 设置 › 更多设置 › 开发者选项 › 问题报告：一行写「无」或「留着 N 份，最新的 …」；列表最新的在上；一份的页上是时间（几次、最后一次）、系统、应用版本、原因和日志全文，动作「存到文件」（u）、「分享」（s）、「删除」（d），删掉的也从通知里拿掉。开发者选项只在开发者模式下有，通知点开的这一页不要开发者模式。设置经 `settings.get` 的 `reports` 读，经 `settings.set` 的 `report_save`、`report_share`、`report_delete`（值是报告的编号）做（`ui/names.go`）。
@@ -841,13 +842,14 @@ mediad 打开视频迟迟不回答（2026-11-30，开发机）：
 
 - **系统服务崩溃、卡住的报告**（**未实现**）：服务由 systemd 管（整机）或由 phone-shell 自己起（开发机、`make selftest`）。打算这样做：整机上经 Shell 已有的 D-Bus 连接订阅 `phone-*.service` 的 `PropertiesChanged`（`Result`、`ExecMainStatus`）；开发机上 `programs/shellcmd` 的监管者在服务退出时告诉 Shell。原因写 systemd 的结果（`signal`、`watchdog`、`exit-code`），日志是 journal 里这个单元的最后 20 行，过滤过。服务卡住靠 systemd 的 `WatchdogSec`（有的服务才有）。
 - **渲染器卡住**（进程活着、不再出帧，**未实现**）：看门狗只在渲染器结束时管。
+- **内核没结束这次启动的警告**（**未实现**）：hung task 的警告、没 panic 的 soft lockup 只在 journal 里，手机接着用就没有报告；只有随后的复位（保住了内存）才变成下一次开机的报告（§13.1 最后一行）。
 - **上传**：§13.5 只是设计（**未实现**）。
 - **自测**：没有为报告加新用例。像素自测里的「渲染器崩溃：看门狗启动新的渲染器并补发整帧」多了两步：崩溃后有「屏幕的渲染器崩溃了」的通知，最后清掉通知；这个用例只在像素渲染器上跑，这次没跑（**未验证**）。兼容测试（`cts.script`）里「应用卡住时系统提示无响应」「应用崩溃时系统留下记录」两个用例以后会留下一条问题报告的通知，后面的用例不看通知；这次没改、没跑（**未验证**）。
 - QEMU **未验证**，一加 6T **未上真机**（步骤在 [39](39-oneplus-6t.md) §14.51）。
 
 ### 13.7 怎么跑、跑过什么
 
-- Go 测试：`go test ./shell -run 'Report|CrashLoop|CrashBacktrace|CrashRecordsWrittenOffTheLoop|DevBugreport'`（`TestReportScrub`、`TestReportCodeLines`：过滤；`TestReportsOfAppCrashes`：应用崩溃、同一件事算在一份上、通知、重启后还在、至多 30 份；`TestReportsLeftByThePreviousShell`：卡住的循环的报告、下一个 Shell 开机时的通知；`TestReportOfTheShellsOwnCrash`：子进程真的 panic，下一个 Shell 从临终输出得到报告；`TestReportOfARendererCrash`：渲染器死于 SIGSEGV；`TestReportOfAnANR`；`TestReportSaveShareDelete`、`TestReportsNotificationSave`：存到文件、分享面板、删除）；设置：`go test ./apps/settings -run Reports`；套件：`python3 -m unittest tools/phone_chroot_test.py -k test_collect_takes_the_problem_reports`；整个包 `go test -timeout 30m ./shell`。
+- Go 测试：`go test ./shell -run 'Report|CrashLoop|CrashBacktrace|CrashRecordsWrittenOffTheLoop|DevBugreport'`（`TestReportScrub`、`TestReportCodeLines`：过滤；`TestReportsOfAppCrashes`：应用崩溃、同一件事算在一份上、通知、重启后还在、至多 30 份；`TestReportsLeftByThePreviousShell`：卡住的循环的报告、下一个 Shell 开机时的通知；`TestReportOfTheShellsOwnCrash`：子进程真的 panic，下一个 Shell 从临终输出得到报告；`TestReportOfARendererCrash`：渲染器死于 SIGSEGV；`TestReportOfAnANR`；`TestReportOfTheKernelEndingTheBootBefore`：phone-lastboot 记下的 soft lockup 和 panic 各一份，Shell 重启不再报，正常关机、没有检测器那一行的复位不报（2026-12-01；旧代码上没有报告而失败）；`TestReportSaveShareDelete`、`TestReportsNotificationSave`：存到文件、分享面板、删除）；设置：`go test ./apps/settings -run Reports`；套件：`python3 -m unittest tools/phone_chroot_test.py -k test_collect_takes_the_problem_reports`；整个包 `go test -timeout 30m ./shell`。
 - 结果（2026-11-30，开发机）：上面的测试都通过（和语言、别的测试的先后无关：`-shuffle=on` 也通过）；`go test ./apps/settings ./ui ./programs/shellcmd` 通过；套件的 45 个测试通过；`TestSelftestScenario` 的 27 个部分一个一个跑（`KARIO_E2E_PART`），都通过：有了报告和它的通知，原有用例的「没有通知」和文字快照都照旧（e2e 里没有应用崩溃、没有「没有响应」；循环的看门狗只在屏上的 Shell 里跑，无头的自测里没有它）；包里别的测试（`-skip '^TestSelftestScenario$'`）也都通过（228 秒）。整个包一次跑完（测试锁下）这次没排到。`make selftest`、像素自测、兼容测试、QEMU 这次都没跑（**未验证**）。
 
 ## 14. 开发机上的几小时使用：内存和描述符不涨（2026-11-30，开发机；**未上真机**）

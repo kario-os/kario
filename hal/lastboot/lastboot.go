@@ -12,10 +12,17 @@
 //	a panic's record                       panic (watchdog: a lockup detector's)
 //	a watchdog's record of its reset       watchdog
 //	shut down                              normal
+//	not shut down, a lockup detector's     watchdog
+//	warning in pstore's console
 //	not shut down, pstore holds something  reset (one that kept the RAM: the power
 //	                                       key held, a watchdog that left no record;
 //	                                       which is not known)
 //	not shut down, pstore empty            power loss (or a reset that lost the RAM)
+//
+// After a lockup detector's panic, or a reset that kept a detector's
+// warning in the console, the summary is the detector's own line (which
+// CPU, which task) and the call trace under it is kept for the problem
+// report.
 //
 // pstore is emptied once its files are kept, so the next boot neither
 // keeps them again nor takes an old panic for its own.
@@ -67,6 +74,8 @@ const (
 	// fileMax: a pstore file is kept by its end past this (ramoops' zones
 	// are a few hundred KiB; pmsg's 2 MiB on the 6T).
 	fileMax = 4 << 20
+	// traceMax: the frames of a call trace kept in the record.
+	traceMax = 16
 )
 
 // Restart is how one boot ended.
@@ -75,11 +84,16 @@ type Restart struct {
 	// was kept: the first boot, or before phone-lastboot).
 	Boot   string `json:"boot,omitempty"`
 	Reason string `json:"reason"`
-	// Summary is the panic's own line ("Kernel panic - not syncing: ...").
+	// Summary is the panic's own line ("Kernel panic - not syncing: ..."),
+	// or a lockup detector's ("BUG: soft lockup - CPU#4 stuck for 23s!
+	// [modprobe:611]") where one ended the boot.
 	Summary string `json:"summary,omitempty"`
 	// Watchdog names the watchdog whose driver found that it reset the
 	// machine (its identity: "i6300ESB timer", "qcom_wdt").
 	Watchdog string `json:"watchdog,omitempty"`
+	// Trace is the call trace's frames under Summary's line (under the
+	// panic's for a panic without a detector).
+	Trace []string `json:"trace,omitempty"`
 	// Found: when the next boot read it.
 	Found time.Time `json:"found"`
 	// Dir is where its pstore files are kept, relative to Dir; Files their names.
@@ -105,12 +119,16 @@ type Paths struct {
 	Watchdogs string
 	// Mount: mount pstore's file system on Pstore if nothing is mounted there.
 	Mount bool
+	// Sysctl is the kernel's sysctl directory, Backend the file naming
+	// pstore's backend (GuardPanics).
+	Sysctl  string
+	Backend string
 }
 
 // System is the phone's: pstore's file system, the Shell's state directory.
 func System() Paths {
 	return Paths{Pstore: "/sys/fs/pstore", State: "/var/lib/phone", BootID: "/proc/sys/kernel/random/boot_id",
-		Watchdogs: "/sys/class/watchdog", Mount: true}
+		Watchdogs: "/sys/class/watchdog", Mount: true, Sysctl: "/proc/sys/kernel", Backend: "/sys/module/pstore/parameters/backend"}
 }
 
 func (p Paths) bootID() (string, error) {
@@ -160,7 +178,7 @@ func Collect(p Paths, now time.Time, logf func(string, ...any)) (Record, error) 
 	if had {
 		last.Boot = prev.Boot
 	}
-	last.Reason, last.Summary = classify(!had || prev.Clean, last.Watchdog != "", names, data)
+	last.Reason, last.Summary, last.Trace = classify(!had || prev.Clean, last.Watchdog != "", names, data)
 	if len(names) > 0 {
 		last.Dir = cmp.Or(last.Boot, "before-"+cur)
 		if err := keepFiles(filepath.Join(p.State, Dir, last.Dir), names, data, &last); err != nil {
@@ -240,6 +258,12 @@ func readPstore(dir string, logf func(string, ...any)) ([]string, map[string][]b
 var (
 	panicLine = regexp.MustCompile(`Kernel panic - not syncing: [^\n]*`)
 	lockup    = regexp.MustCompile(`(?i)lockup|hung[_ ]task|watchdog`)
+	// The lockup detectors' own lines (kernel/watchdog.c, kernel/hung_task.c,
+	// RCU's stall warning), which name the CPU or the task.
+	detectorLine = regexp.MustCompile(`BUG: soft lockup - CPU#\d+ stuck for \d+s![^\n]*|CPU\d+: Watchdog detected hard LOCKUP on cpu \d+|INFO: task .+? blocked[^\n]*? for more than \d+ seconds\.|rcu: INFO: \S+ (?:self-detected stall|detected stalls)[^\n]*`)
+	// A logged line's level and times ("<0>[  236.081010] ").
+	logPrefix = regexp.MustCompile(`^(?:<\d+>)?(?:\[[^\]]*\])* ?`)
+	frameLine = regexp.MustCompile(`^\s*[\w.$]+\+0x[0-9a-f]+/0x[0-9a-f]+`)
 )
 
 // watchdogReset is the identity of the watchdog whose driver found at
@@ -265,32 +289,141 @@ func watchdogReset(dir string) string {
 // classify tells the reason from whether the boot was shut down, whether
 // a watchdog reset it and its pstore files. A dmesg record starts with
 // the kernel's reason for the dump ("Panic#1 Part1", "Oops#1 Part1").
-func classify(clean, watchdog bool, names []string, data map[string][]byte) (reason, summary string) {
+func classify(clean, watchdog bool, names []string, data map[string][]byte) (reason, summary string, trace []string) {
+	var panicked, detector string
 	for _, n := range names {
 		if !strings.HasPrefix(n, "dmesg-") || !bytes.HasPrefix(data[n], []byte("Panic#")) {
 			continue
 		}
 		reason = Panic
-		if m := panicLine.Find(data[n]); m != nil && summary == "" {
-			summary = strings.TrimSpace(string(m))
-			if r := []rune(summary); len(r) > 200 {
-				summary = string(r[:200]) + "…"
+		if panicked != "" {
+			continue
+		}
+		lines := logLines(data[n])
+		for i, l := range lines {
+			if panicked = panicLine.FindString(l); panicked == "" {
+				continue
 			}
+			if lockup.MatchString(panicked) {
+				detector, trace = detected(lines[:i])
+			} else {
+				trace = traceIn(lines[i+1:])
+			}
+			break
 		}
 	}
-	switch {
-	case reason == Panic && lockup.MatchString(summary):
-		return Watchdog, summary
-	case reason == Panic:
-		return Panic, summary
-	case watchdog:
-		return Watchdog, ""
-	case clean:
-		return Normal, ""
-	case len(names) > 0:
-		return Reset, ""
+	// The dump is the log's last few KiB; the console has more of it.
+	consoles := func() (string, []string) {
+		var lines []string
+		for _, n := range names {
+			if strings.HasPrefix(n, "console-") {
+				lines = append(lines, logLines(data[n])...)
+			}
+		}
+		return detected(lines)
 	}
-	return PowerLoss, ""
+	switch {
+	case reason == Panic && lockup.MatchString(panicked):
+		if detector == "" {
+			detector, trace = consoles()
+		}
+		return Watchdog, firstLine(cmp.Or(detector, panicked)), trace
+	case reason == Panic:
+		return Panic, firstLine(panicked), trace
+	case watchdog:
+		detector, trace = consoles()
+		return Watchdog, firstLine(detector), trace
+	case clean:
+		return Normal, "", nil
+	case len(names) > 0:
+		if detector, trace = consoles(); detector != "" {
+			return Watchdog, firstLine(detector), trace
+		}
+		return Reset, "", nil
+	}
+	return PowerLoss, "", nil
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > 200 {
+		s = string(r[:200]) + "…"
+	}
+	return s
+}
+
+// logLines is a pstore file's lines without their levels and times.
+func logLines(raw []byte) []string {
+	lines := strings.Split(string(raw), "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimRight(logPrefix.ReplaceAllString(l, ""), " \r")
+	}
+	return lines
+}
+
+// detected is the last lockup detector's line in lines and the call trace
+// that follows it there.
+func detected(lines []string) (string, []string) {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if m := detectorLine.FindString(lines[i]); m != "" {
+			return m, traceIn(lines[i+1:])
+		}
+	}
+	return "", nil
+}
+
+// traceIn is the frames of the first call trace in lines.
+func traceIn(lines []string) []string {
+	var out []string
+	for i, l := range lines {
+		if strings.TrimSpace(l) != "Call trace:" {
+			continue
+		}
+		for _, f := range lines[i+1:] {
+			if !frameLine.MatchString(f) || len(out) == traceMax {
+				break
+			}
+			out = append(out, strings.TrimSpace(f))
+		}
+		break
+	}
+	return out
+}
+
+// The lockup detectors' panics: the board's kernel turns them on (the
+// 6T's, kario-bsp's phone-fajita.cfg) so that a hang restarts the phone
+// with its record in pstore.
+var lockupPanics = []string{"softlockup_panic", "hardlockup_panic", "hung_task_panic"}
+
+// GuardPanics leaves the lockup detectors' panics on only where pstore has
+// a backend to keep their record: without one the restart would keep
+// nothing (Settings would call it a power loss) and the warning alone, in
+// the journal, says more. Logs what it found.
+func GuardPanics(p Paths, logf func(string, ...any)) {
+	if p.Sysctl == "" {
+		return
+	}
+	var on []string
+	for _, k := range lockupPanics {
+		raw, err := os.ReadFile(filepath.Join(p.Sysctl, k))
+		if v := strings.TrimSpace(string(raw)); err == nil && v != "" && v != "0" {
+			on = append(on, k)
+		}
+	}
+	if len(on) == 0 {
+		return
+	}
+	raw, _ := os.ReadFile(p.Backend)
+	if b := strings.TrimSpace(string(raw)); b != "" && b != "(null)" {
+		logf("lockup detectors: %s on, pstore's %s keeps the panic", strings.Join(on, ", "), b)
+		return
+	}
+	for _, k := range on {
+		if err := os.WriteFile(filepath.Join(p.Sysctl, k), []byte("0\n"), 0o644); err != nil {
+			logf("lockup detectors: %v", err)
+		}
+	}
+	logf("lockup detectors: no pstore backend, %s set to 0: a lockup only warns", strings.Join(on, ", "))
 }
 
 // keepFiles writes the files into dir, each whole, then RestartFile: a
