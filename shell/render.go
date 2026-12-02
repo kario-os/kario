@@ -157,7 +157,7 @@ func (c *Core) render(can *cv.Canvas) {
 
 // The order the status bar's marks give way on a full bar, first to go
 // first, as phone-paint's (paint.rs GIVE_WAY); stays is the rank of the
-// marks that never do: the input method, the location in use, the
+// marks that never do: the input method, the location in use, Wi-Fi, the
 // network and the battery.
 const (
 	giveSpeed = iota
@@ -228,6 +228,7 @@ func (c *Core) statusMarks(given int) string {
 	if c.vpnUp() {
 		add(giveVPN, "VPN")
 	}
+	add(stays, c.wifiMark())
 	if given <= giveVoLTE {
 		add(stays, c.telRight())
 	} else {

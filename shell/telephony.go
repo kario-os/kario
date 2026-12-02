@@ -471,13 +471,7 @@ func (c *Core) telBars() string {
 	if c.tel == nil || !c.tel.Registered {
 		return tr.T("No service")
 	}
-	bars := []string{"▁", "▂", "▄", "▆", "█"}
-	s := ""
-	for i := 0; i < 4; i++ {
-		if i < c.shownSignal() {
-			s += bars[i+1]
-		}
-	}
+	s := barsText(c.shownSignal())
 	if net := c.netLabel(); net != "" {
 		s = net + " " + s
 	}

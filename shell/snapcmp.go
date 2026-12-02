@@ -387,6 +387,7 @@ func snapName(line string) (string, bool) {
 // snapshot takes one snapshot of a compared run: held still, masked,
 // compared (or recorded).
 func (r *Runner) snapshot(name string) error {
+	r.C.wifiBarNow()
 	b := r.Baselines
 	if b != nil {
 		// The text renderer's idle screen is a document the tick rebuilds.

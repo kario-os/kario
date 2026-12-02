@@ -866,9 +866,12 @@ const WIDEST_SPEED: &str = "999K/s";
 /// The room left between the clock, the middle's text and the marks.
 const STATUS_GAP: f32 = 4.0;
 
+/// The Wi-Fi mark's width on the bar, with the gap to the mark right of it.
+const WIFI_W: f32 = 20.0;
+
 /// The status bar's marks that give way on a full bar, first to go first
-/// (23-renderer-protocol.md §4). The battery, the signal and network, the
-/// input method and the location in use always stay.
+/// (23-renderer-protocol.md §4). The battery, the signal and network,
+/// Wi-Fi, the input method and the location in use always stay.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mark {
     Speed,
@@ -913,6 +916,11 @@ fn percent(s: &Status) -> String {
     format!("{}%", s.battery.clamp(0, 100))
 }
 
+/// The bar draws the Wi-Fi mark: the station is in a state it knows.
+fn wifi_shown(s: &Status) -> bool {
+    matches!(s.wifi.as_str(), "connected" | "connecting" | "no_internet")
+}
+
 /// Lays the bar out: the middle's text centred on the bar where the marks
 /// leave it room, else between the clock and the marks; the marks giving
 /// way in GIVE_WAY's order until it fits; a text too long even then cut.
@@ -930,6 +938,9 @@ fn status_layout(cv: &Canvas, s: &Status) -> StatusLayout {
     }
     if s.location || s.location_bg {
         stay += 10.0;
+    }
+    if wifi_shown(s) {
+        stay += WIFI_W;
     }
     let on: Vec<Mark> = GIVE_WAY.into_iter().filter(|m| mark_w(cv, s, *m) > 0.0).collect();
     // Where the marks shown start, from the right.
@@ -968,8 +979,8 @@ fn status(cv: &mut Canvas, s: &Status, fill: f32) {
         crate::morph::text(cv, crate::morph::key(&("status.mid", &s.mid_kind)), How::Digits, Face::Bold, CAPTION, lay.mid_x, 0.5, 2.0, &lay.mid, c);
     }
     // Right to left: battery and its percentage, signal bars, network,
-    // VoLTE, VPN, input method, personal hotspot, sound mode, location in
-    // use, padlock, network speed.
+    // VoLTE, Wi-Fi, VPN, input method, personal hotspot, sound mode,
+    // location in use, padlock, network speed.
     let mut x = cv.w - PAD - 16.0;
     // The battery saver's colour stays on a low battery too, as iOS's.
     let (c, low) = if s.saver { (pal().warn, pal().warn) } else { (pal().fg, pal().danger) };
@@ -997,6 +1008,10 @@ fn status(cv: &mut Canvas, s: &Status, fill: f32) {
     if on(Mark::Volte) {
         x -= cv.measure(Face::Sans, MICRO, VOLTE) + 4.0;
         cv.text(Face::Sans, MICRO, x, 3.0, VOLTE, pal().fg);
+    }
+    if wifi_shown(s) {
+        x -= WIFI_W;
+        wifi(cv, x + (WIFI_W - 4.0) / 2.0, s);
     }
     if on(Mark::Vpn) {
         x -= 16.0;
@@ -1031,6 +1046,43 @@ fn status(cv: &mut Canvas, s: &Status, fill: f32) {
     if on(Mark::Speed) {
         x -= cv.measure(Face::Sans, MICRO, &s.speed) + 4.0;
         crate::morph::text(cv, crate::morph::key(&"status.speed"), How::Digits, Face::Sans, MICRO, x, 1.0, 3.0, &s.speed, pal().fg);
+    }
+}
+
+/// Where the Wi-Fi fan's point is, from the bar's top.
+const WIFI_Y: f32 = 12.5;
+
+// wifi is the Wi-Fi mark centred on cx: a fan of a sector and three bands
+// opening up from its point at WIFI_Y, 90 degrees wide, lit from the
+// point as far as the bars (one at least on a network), the rest in the
+// line colour; all dim while it connects; with an exclamation mark in the
+// warning colour at its lower right where there is no way to the
+// internet (Android's).
+fn wifi(cv: &mut Canvas, cx: f32, s: &Status) {
+    let (lit, unlit) = match s.wifi.as_str() {
+        "connecting" => (0, pal().dim),
+        _ => (s.wifi_signal.clamp(1, 4), pal().line),
+    };
+    let half = std::f32::consts::FRAC_PI_4;
+    let arc = |r: f32, k: i32| {
+        let a = -half + half * k as f32 / 4.0;
+        (cx + r * a.sin(), WIFI_Y - r * a.cos())
+    };
+    for i in 0..4 {
+        let (r0, r1) = if i == 0 { (0.0, 2.6) } else { (1.0 + 2.6 * i as f32, 2.5 + 2.6 * i as f32) };
+        let mut pts: Vec<(f32, f32)> = (0..=8).map(|k| arc(r1, k)).collect();
+        if r0 > 0.0 {
+            pts.extend((0..=8).rev().map(|k| arc(r0, k)));
+        } else {
+            pts.push((cx, WIFI_Y));
+        }
+        let c = if i < lit { pal().fg } else { unlit };
+        cv.polygon(&pts, c, c, 0.2);
+    }
+    if s.wifi == "no_internet" {
+        cv.rect(cx + 3.8, 5.2, 3.2, 7.8, pal().bar);
+        cv.rect(cx + 4.6, 6.0, 1.6, 4.4, pal().warn);
+        cv.rect(cx + 4.6, 11.2, 1.6, 1.5, pal().warn);
     }
 }
 
@@ -3323,7 +3375,52 @@ mod tests {
             hotspot: true,
             speed: "999K/s".into(),
             sound: "vibrate".into(),
+            wifi: "connected".into(),
+            wifi_signal: 3,
             ..Default::default()
+        }
+    }
+
+    // The Wi-Fi mark on every form factor: none off a network (or in a
+    // state it does not know); on one, as many of its bands lit as the
+    // bars (the first even with none); dim while it connects; an
+    // exclamation mark in the warning colour where there is no way to the
+    // internet. It is drawn within its own room, left of the network type.
+    #[test]
+    fn the_status_bar_shows_wifi() {
+        let Ok(fonts) = crate::canvas::Fonts::load() else { return };
+        let fonts: &'static crate::canvas::Fonts = Box::leak(Box::new(fonts));
+        for (w, h, k) in FORMS {
+            let draw = |wifi: &str, bars: i32| {
+                let mut cv = Canvas::new(w, h, k, fonts);
+                status(&mut cv, &Status { time: "12:34".into(), net: "4G".into(), signal: 3, battery: 80, percent: true, wifi: wifi.into(), wifi_signal: bars, ..Default::default() }, 1.0);
+                cv
+            };
+            let none = draw("", 0);
+            assert!(draw("roaming", 3).pm == none.pm, "{w}x{h}: a state it does not know drew something");
+            let lit: Vec<Canvas> = (1..=4).map(|b| draw("connected", b)).collect();
+            for (i, a) in lit.iter().enumerate() {
+                assert!(a.pm != none.pm, "{w}x{h}: {} bars drew nothing", i + 1);
+                for b in &lit[i + 1..] {
+                    assert!(a.pm != b.pm, "{w}x{h}: the bars look alike");
+                }
+            }
+            assert!(draw("connected", 0).pm == lit[0].pm, "{w}x{h}: no bars on a network is not the first lit");
+            let (joining, limited) = (draw("connecting", 0), draw("no_internet", 3));
+            assert!(joining.pm != none.pm && lit.iter().all(|c| c.pm != joining.pm), "{w}x{h}: connecting looks like another state");
+            assert!(limited.pm != lit[2].pm, "{w}x{h}: no internet looks connected");
+            // Where it drew: right of the clock, left of the network type.
+            let net_x = none.w - PAD - 16.0 - none.measure(Face::Bold, MICRO, "80%") - 2.0 - 16.0 - none.measure(Face::Bold, MICRO, "4G") - 4.0;
+            let (x0, x1) = (net_x - WIFI_W, net_x);
+            let warn = (pal().warn.0, pal().warn.1, pal().warn.2);
+            let fg = (pal().fg.0, pal().fg.1, pal().fg.2);
+            let colours = |cv: &Canvas| {
+                bar_cols(cv, x0, x1).into_iter().map(|p| ((p >> 24) as u8, (p >> 16) as u8, (p >> 8) as u8)).collect::<std::collections::HashSet<_>>()
+            };
+            assert!(bar_cols(&lit[3], net_x, none.w) == bar_cols(&none, net_x, none.w), "{w}x{h}: drawn over the network type or the battery");
+            assert!(bar_cols(&lit[3], 0.0, x0) == bar_cols(&none, 0.0, x0), "{w}x{h}: drawn left of its room");
+            assert!(colours(&limited).contains(&warn) && !colours(&lit[2]).contains(&warn), "{w}x{h}: the exclamation mark");
+            assert!(colours(&lit[0]).contains(&fg) && !colours(&joining).contains(&fg), "{w}x{h}: lit while it connects");
         }
     }
 
@@ -3351,8 +3448,18 @@ mod tests {
                 let bare = Status { time: "12:34".into(), mid: mid.into(), mid_kind: kind.into(), ..Default::default() };
                 let (full, alone) = (draw(&crowded(mid, kind)), draw(&bare));
                 let mw = alone.measure(Face::Bold, CAPTION, mid);
-                let (x0, x1) = ((alone.w - mw) / 2.0, (alone.w + mw) / 2.0);
-                assert!(bar_cols(&full, x0, x1) == bar_cols(&alone, x0, x1), "{w}x{h}: the marks are drawn over {mid:?}");
+                // Centred, or where the marks that stay leave no room for
+                // that, between the clock and the marks: drawn there alone.
+                let at = status_layout(&full, &crowded(mid, kind)).mid_x;
+                let mut reference = Canvas::new(w, h, k, fonts);
+                reference.rect(0.0, 0.0, reference.w, STATUS_H, pal().bar);
+                let c = if kind == "call" { pal().ok } else { pal().warn };
+                crate::morph::text(&mut reference, crate::morph::key(&("status.mid", kind)), How::Digits, Face::Bold, CAPTION, at, 0.5, 2.0, mid, c);
+                let (x0, x1) = (at, at + mw);
+                assert!(bar_cols(&full, x0, x1) == bar_cols(&reference, x0, x1), "{w}x{h}: the marks are drawn over {mid:?}");
+                if at == (alone.w - mw) / 2.0 {
+                    assert!(bar_cols(&full, x0, x1) == bar_cols(&alone, x0, x1), "{w}x{h}: {mid:?} centred is not drawn as on a bar alone");
+                }
                 let clock = PAD + alone.measure(Face::Sans, CAPTION, "12:34");
                 assert!(bar_cols(&full, 0.0, clock) == bar_cols(&alone, 0.0, clock), "{w}x{h}: the clock is drawn over");
             }
@@ -3382,7 +3489,7 @@ mod tests {
                 assert!(bar_cols(&with, 0.0, clock + 1.0) == bar_cols(&without, 0.0, clock + 1.0), "{w}x{h}: {mid:?} is drawn over the clock");
                 let lay = status_layout(&with, &s(mid));
                 let end = lay.mid_x + with.measure(Face::Bold, CAPTION, &lay.mid);
-                let stay = 16.0 + 6.0 + 16.0 + with.measure(Face::Bold, MICRO, "4G") + 4.0 + with.measure(Face::Bold, MICRO, "\u{62fc}") + 4.0 + 10.0;
+                let stay = 16.0 + 6.0 + 16.0 + with.measure(Face::Bold, MICRO, "4G") + 4.0 + with.measure(Face::Bold, MICRO, "\u{62fc}") + 4.0 + 10.0 + WIFI_W;
                 let marks = with.w - PAD - stay - lay.shown.iter().map(|m| mark_w(&with, &s(mid), *m)).sum::<f32>();
                 assert!(lay.mid_x >= clock + STATUS_GAP && end <= marks - STATUS_GAP + 0.01, "{w}x{h}: {lay:?} ends at {end}, the marks start at {marks}");
                 assert!(lay.mid == mid || lay.mid.ends_with('\u{2026}'), "{w}x{h}: {lay:?}");
@@ -3394,11 +3501,13 @@ mod tests {
     }
 
     // The marks give way in GIVE_WAY's order (those that go are always
-    // the first of those on), never the battery, signal, network, input
-    // method or location; a call on the 12-key bar keeps only those, the
-    // QWERTY bar keeps the sound mode and VPN beside it, the wide bar all
-    // but the speed; with nothing in the middle only the speed goes on the
-    // narrow bars.
+    // the first of those on), never the battery, signal, network, Wi-Fi,
+    // input method or location. Without Wi-Fi a call on the 12-key bar
+    // keeps only those, the QWERTY bar keeps the sound mode and VPN beside
+    // it; with Wi-Fi the 12-key bar keeps VPN and the sound mode (the call
+    // moves toward the clock), the QWERTY bar the sound mode; the wide bar
+    // all but the speed. With nothing in the middle the speed goes on the
+    // narrow bars, and VoLTE too with Wi-Fi.
     #[test]
     fn the_marks_give_way_in_order() {
         let Ok(fonts) = crate::canvas::Fonts::load() else { return };
@@ -3412,15 +3521,27 @@ mod tests {
             }
         }
         let (t9, qwerty, wide, six_t) = (FORMS[0], FORMS[1], FORMS[2], FORMS[3]);
-        assert_eq!(shown(t9, &crowded(call, "call")), vec![]);
-        assert_eq!(shown(six_t, &crowded(call, "call")), vec![]);
-        assert_eq!(shown(qwerty, &crowded(call, "call")), vec![Mark::Vpn, Mark::Sound]);
-        assert_eq!(shown(wide, &crowded(call, "call")), GIVE_WAY[1..].to_vec());
+        let no_wifi = |mid: &str| Status { wifi: String::new(), ..crowded(mid, "call") };
         for form in [t9, six_t] {
-            assert_eq!(shown(form, &crowded("", "")), GIVE_WAY[1..].to_vec(), "{form:?}");
+            assert_eq!(shown(form, &no_wifi(call)), vec![], "{form:?}");
+            assert_eq!(shown(form, &crowded(call, "call")), vec![Mark::Vpn, Mark::Sound], "{form:?}");
+            assert_eq!(shown(form, &no_wifi("")), GIVE_WAY[1..].to_vec(), "{form:?}");
+            assert_eq!(shown(form, &crowded("", "")), GIVE_WAY[2..].to_vec(), "{form:?}");
         }
+        assert_eq!(shown(qwerty, &no_wifi(call)), vec![Mark::Vpn, Mark::Sound]);
+        assert_eq!(shown(qwerty, &crowded(call, "call")), vec![Mark::Sound]);
+        assert_eq!(shown(wide, &crowded(call, "call")), GIVE_WAY[1..].to_vec());
         for form in [qwerty, wide] {
             assert_eq!(shown(form, &crowded("", "")), GIVE_WAY.to_vec(), "{form:?}");
+        }
+        // On the narrow bars Wi-Fi leaves no room to centre the call: it
+        // goes between the clock and the marks, which then have room for
+        // VPN and the sound mode.
+        for form in [t9, six_t] {
+            let cv = Canvas::new(form.0, form.1, form.2, fonts);
+            let clock = PAD + cv.measure(Face::Sans, CAPTION, "12:34");
+            let at = status_layout(&cv, &crowded(call, "call")).mid_x;
+            assert!(at >= clock + STATUS_GAP && at < (cv.w - cv.measure(Face::Bold, CAPTION, call)) / 2.0, "{form:?}: the call at {at}");
         }
         // What stays is drawn: the location's pin with a call on the narrow bar.
         let mut cv = Canvas::new(480, 640, 2.0, fonts);

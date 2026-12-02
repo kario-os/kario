@@ -62,6 +62,9 @@ type fakeIwd struct {
 	ap    dbus.ObjectPath
 	// kernel is the kernel's lines, as the journal has them.
 	kernel []string
+	// rssi: the station diagnostics' RSSI on a network (dBm); 0, iwd
+	// has no diagnostics.
+	rssi int16
 }
 
 // fakeNet is a network in range: its type, its access point's passphrase
@@ -503,6 +506,13 @@ func (o *fakeIwdObj) CallWithContext(ctx context.Context, method string, flags d
 		defer o.f.mu.Unlock()
 		o.f.scans++
 		return &dbus.Call{}
+	case iwdStaDiag + ".GetDiagnostics":
+		o.f.mu.Lock()
+		defer o.f.mu.Unlock()
+		if o.f.rssi == 0 || o.f.state != "connected" {
+			return &dbus.Call{Err: fmt.Errorf("fake iwd: no %s", method)}
+		}
+		return &dbus.Call{Body: []any{map[string]dbus.Variant{"RSSI": dbus.MakeVariant(o.f.rssi), "Frequency": dbus.MakeVariant(uint32(5200))}}}
 	case iwdSta + ".GetOrderedNetworks":
 		var ordered []struct {
 			Path   dbus.ObjectPath

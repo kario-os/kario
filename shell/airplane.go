@@ -57,6 +57,8 @@ type radioShell struct {
 	search    *App // the app whose Bluetooth search runs (radios.go)
 	// netApps: the network as the apps are told it (netmove.go).
 	netApps netAppsState
+	// wifiBar: the station as the status bar shows it (wifibar.go).
+	wifiBar wifiBarState
 	// roamNote: the roaming kind the data roaming notification is up for,
 	// "" while there is none.
 	roamNote string

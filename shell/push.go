@@ -550,6 +550,7 @@ type pushNetState struct {
 // On the loop; the look at Wi-Fi is off it.
 func (c *Core) pushNetCheck(again bool) {
 	c.netAppsCheck()
+	c.wifiBarLook()
 	if !c.pushUp {
 		return
 	}

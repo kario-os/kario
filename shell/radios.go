@@ -36,6 +36,9 @@ type wifiRadio interface {
 	// link is only the network the station is on, without the scan
 	// state starts: the move from an old phone looks every few seconds.
 	link() (wifiLink, error)
+	// bar is what the status bar shows of the station (wifibar.go),
+	// without a scan: it looks every few seconds.
+	bar() (wifiBar, error)
 	setEnabled(on bool) error
 	connect(ssid string, cred ui.WifiArgs) error
 	forget(ssid string) error
@@ -385,6 +388,8 @@ type simNet struct {
 	// meteredHint: what its DHCP server says of being metered (a phone's
 	// hotspot sends Android's hint, metered.go).
 	meteredHint string
+	// noRoute: its DHCP server gives the phone no router.
+	noRoute bool
 }
 
 type simWifi struct {
@@ -395,6 +400,8 @@ type simWifi struct {
 	// addr is the phone's address on the network it is on (tests change
 	// it as a new DHCP lease would).
 	addr string
+	// joining is the network connect is on its way to.
+	joining string
 }
 
 func newSimWifi() *simWifi {
@@ -503,9 +510,13 @@ func (s *simWifi) find(ssid string) *simNet {
 }
 
 func (s *simWifi) connect(ssid string, cred ui.WifiArgs) error {
+	s.mu.Lock()
+	s.joining = ssid
+	s.mu.Unlock()
 	time.Sleep(300 * time.Millisecond)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.joining = ""
 	n := s.find(ssid)
 	pass := cred.Passphrase
 	switch {

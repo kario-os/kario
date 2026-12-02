@@ -520,7 +520,7 @@ key esc
 key f4
 
 #part radio
-== Wi-Fi 和蓝牙：设置里连上带密码的网络（密码只交给系统）；蓝牙关了再开，在「配对新设备」里搜索到耳机并配对（耳机没有屏幕，不用核对配对码），配对好页面自己关上
+== Wi-Fi 和蓝牙：设置里连上带密码的网络（密码只交给系统），状态栏随之显示 Wi-Fi 的格数；蓝牙关了再开，在「配对新设备」里搜索到耳机并配对（耳机没有屏幕，不用核对配对码），配对好页面自己关上
 require-radios
 require-wifi-ap
 require-bt-peer
@@ -544,6 +544,7 @@ key enter
 wait 已连接
 key esc
 wait 已连接「Kario-Test」
+wait-re WiFi[▂▄▆█!]
 bt-peer Kario 耳机
 type /
 type 蓝牙

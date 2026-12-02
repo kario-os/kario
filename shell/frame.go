@@ -149,6 +149,11 @@ type FrameStatus struct {
 	// Saver: the battery saver is on (saver.go), in force or waiting on
 	// external power: the battery takes the warning colour.
 	Saver bool `json:"saver,omitempty"`
+	// Wifi: the Wi-Fi station (wifibar.go): "connected" (WifiSignal its
+	// bars), "connecting", "no_internet" (on a network, no default route
+	// out of it); none while Wi-Fi is off or on no network.
+	Wifi       string `json:"wifi,omitempty"`
+	WifiSignal int    `json:"wifi_signal,omitempty"` // bars, 0-4
 }
 
 type FrameScroll struct {
@@ -514,6 +519,7 @@ func (c *Core) frameStatus() FrameStatus {
 	s.VPN = c.vpnUp()
 	s.Hotspot = c.hotspot.on
 	s.Saver = c.saverMarked()
+	s.Wifi, s.WifiSignal = c.wifiShown()
 	if m := c.soundMode(); m != ui.SoundRing {
 		s.Sound = m
 	}

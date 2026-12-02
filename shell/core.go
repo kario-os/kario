@@ -1609,6 +1609,7 @@ func (c *Core) expire(waited time.Duration) {
 	c.tellShellRestart()
 	c.checkUSB()
 	c.sampleSpeed()
+	c.wifiBarTick()
 	c.dataTick()
 	c.checkCPU()
 	c.outerTick()

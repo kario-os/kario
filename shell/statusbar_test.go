@@ -13,14 +13,21 @@ import (
 // The text status bar with every mark on keeps the clock whole and the
 // marks clear of it; words in the middle stay whole beside the marks,
 // which give way in their order (the speed, VoLTE, padlock, percentage,
-// hotspot, VPN, sound mode) while the input method, the location, the
-// network and the battery stay; words too long for the room left are cut.
+// hotspot, VPN, sound mode) while the input method, the location, Wi-Fi,
+// the network and the battery stay; words too long for the room left are
+// cut.
 func TestStatusBarGivesWay(t *testing.T) {
 	defer i18n.SetLang(i18n.Lang())
 	c := snapCore(t)
 	c.tel = &telStatus{Registered: true, Signal: 3, RAT: "4G", Radio: true, Data: true, DataState: "connected", IMS: ui.IMSRegistered}
 	c.keylock, c.hotspot.on, c.vpn.state, c.settings.NetSpeed = true, true, ui.VPNConnected, true
 	c.soundSwitch.pos = ui.SoundVibrate
+	w := newSimWifi()
+	if err := w.connect("Kario-Office", ui.WifiArgs{Passphrase: "kario1234"}); err != nil {
+		t.Fatal(err)
+	}
+	c.wifi = w
+	c.wifiBarNow()
 	bar := func() string {
 		c.loc.handed = time.Now()
 		can := cv.New(c.cfg.W, 1, stBase)
@@ -43,7 +50,7 @@ func TestStatusBarGivesWay(t *testing.T) {
 		return gone > 0
 	}
 	stay := func(right string) bool {
-		return strings.Contains(right, "📍") && strings.Contains(right, "4G ▂▄▆")
+		return strings.Contains(right, "📍") && strings.Contains(right, "WiFi█") && strings.Contains(right, "4G ▂▄▆")
 	}
 
 	i18n.SetLang(i18n.SimplifiedChinese)

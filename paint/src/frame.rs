@@ -189,6 +189,11 @@ pub struct Status {
     /// The battery saver is on (in force, or waiting on external power):
     /// the battery takes the warning colour.
     pub saver: bool,
+    /// The Wi-Fi station: "connected" (`wifi_signal` its bars, 0-4),
+    /// "connecting", "no_internet"; empty (or a state not known here),
+    /// nothing drawn.
+    pub wifi: String,
+    pub wifi_signal: i32,
 }
 
 #[derive(Deserialize, Default)]
