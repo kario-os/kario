@@ -623,6 +623,7 @@
   "The automatic update is paused during the call; it goes on afterwards": "自动更新在通话中暂停，通话结束后继续",
   "The automatic update is paused: the battery is low; it goes on once the phone charges": "自动更新已暂停：电量低，充电时继续",
   "The automatic update is paused while battery saver is on; it goes on once it is off or the phone charges": "省电模式开着，自动更新已暂停；关掉省电模式或充电时继续",
+  "The automatic update is paused while the phone is warm; it goes on once it cools down": "手机发热，自动更新已暂停；凉下来后继续",
   "The automatic update is paused until the phone is on Wi-Fi that is not metered": "自动更新已暂停，连上不按流量计费的 Wi-Fi 后继续",
   "Tab Options": "Tab选项",
   "Tab Unlock": "Tab解锁",

@@ -1,11 +1,16 @@
 package shell
 
 import (
+	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -257,7 +262,8 @@ func TestThermalHot(t *testing.T) {
 
 // Critical: a notice on a lit screen; cooled before thermalOffAfter, the
 // phone stays on; still critical after it, simulated zones power nothing
-// off and the phone's own do (here, on no phone, the Shell only says so).
+// off and the phone's own do (here, on no phone, the Shell only says so;
+// their jump from 30 to 61 counts with the read after it).
 func TestThermalCritical(t *testing.T) {
 	c, logged := saverCore(t)
 	if err := c.SetThermal("bq27411-0", 61); err != nil {
@@ -290,8 +296,9 @@ func TestThermalCritical(t *testing.T) {
 	c.ThermalReal()
 	c.thermalRead(battery(30))
 	c.thermalRead(battery(61))
-	if strings.Contains(logged.String(), "power: poweroff") {
-		t.Fatal("powered off at once")
+	c.thermalRead(battery(61))
+	if c.ThermalLevel() != "critical" || strings.Contains(logged.String(), "power: poweroff") {
+		t.Fatalf("level %s; powered off at once: %s", c.ThermalLevel(), logged.String())
 	}
 	c.thermal.offAt = time.Now().Add(-time.Millisecond)
 	c.thermalRead(battery(61))
@@ -300,15 +307,16 @@ func TestThermalCritical(t *testing.T) {
 	}
 }
 
-// A read no zone can have (a fuel gauge not calibrated, the wrong unit,
-// the kernel's invalid -274) is left out and logged once: it sets no
-// level, so it never powers the phone off, and the other zones still
-// count. Before, a battery stuck at 6553.5 C was critical and powered the
-// phone off 10 s later, at every boot.
+// A read no zone can have (a fuel gauge not calibrated, the wrong unit, an
+// 8-bit 255, the kernel's invalid -274) is logged once and does not
+// count: a zone read nothing else sets no level, so it never powers the
+// phone off, and the other zones still count. Before, a battery stuck at
+// 6553.5 C was critical and powered the phone off 10 s later, at every
+// boot.
 func TestThermalFaultIsNoLevel(t *testing.T) {
 	c, logged := saverCore(t)
 	c.ThermalReal()
-	for _, deg := range []float64{6553.5, 6553.5, -274, 151} {
+	for _, deg := range []float64{6553.5, 6553.5, -274, 151, 255} {
 		c.thermalRead(battery(deg))
 		if c.ThermalLevel() != "normal" || !c.thermal.offAt.IsZero() {
 			t.Fatalf("at %.1f C: level %s, powering off at %v", deg, c.ThermalLevel(), c.thermal.offAt)
@@ -326,6 +334,200 @@ func TestThermalFaultIsNoLevel(t *testing.T) {
 		t.Fatalf("the battery back at 60 C: level %s, want critical", c.ThermalLevel())
 	}
 	c.thermalRead(battery(30))
+	c.thermalRead(battery(30))
+}
+
+// tsens hands a failed register read up as the temperature, a negative
+// errno in millidegrees (get_temp_tsens_valid): -EIO, -EINVAL and
+// -ETIMEDOUT read -0.005, -0.022 and -0.11 C. They are faults: a hot core
+// stays hot, logged once, the read in the dump; a whole tenth under zero
+// is a reading. Before, the core read as cold, and its next read brought
+// the hot toast again.
+func TestThermalTsensErrnoIsAFault(t *testing.T) {
+	c, logged := saverCore(t)
+	c.ThermalReal()
+	var toasts []string
+	c.onToast = func(s string) { toasts = append(toasts, s) }
+	cpu := func(deg float64) []thermalZone {
+		return []thermalZone{{Name: "thermal_zone1", Type: "cpu0-thermal", Kind: thermalCPU, C: deg}}
+	}
+	zone := func(typ string) map[string]any {
+		z, _ := c.thermalReport()["zones"].(map[string]any)[typ].(map[string]any)
+		return z
+	}
+	c.thermalRead(cpu(91))
+	for _, deg := range []float64{-0.005, -0.022, -0.11} {
+		c.thermalRead(cpu(deg))
+		if z := zone("cpu0-thermal"); c.ThermalLevel() != "hot" || z["c"] != 91.0 || z["read"] != deg {
+			t.Fatalf("at %g C: level %s, dump %v", deg, c.ThermalLevel(), z)
+		}
+	}
+	c.thermalRead(cpu(91))
+	if n := strings.Count(logged.String(), "not a temperature"); n != 1 || len(toasts) != 1 {
+		t.Fatalf("the fault logged %d times, %d toasts: %s", n, len(toasts), logged.String())
+	}
+	c.thermalRead(append(cpu(91), thermalZone{Name: "thermal_zone2", Type: "cpu1-thermal", Kind: thermalCPU, C: -0.1}))
+	if z := zone("cpu1-thermal"); z["c"] != -0.1 || z["read"] != nil {
+		t.Fatalf("a core at -0.1 C: %v", z)
+	}
+}
+
+// The phone's own zones: a read more than 20 degrees from the zone's last
+// (a fuel gauge's word wrong over I2C) neither sets a level nor takes one
+// away; it counts once the next read agrees, past 20 degrees on the same
+// side, so a real rise or fall waits a read. A fault between them is no
+// agreeing read; within 20 degrees a read counts at once, and simulated
+// zones as they are set. Before, one battery read of 61 C was critical at
+// once: the screen lit with the power-off notice.
+func TestThermalJumpWaitsForTheNextRead(t *testing.T) {
+	c, logged := saverCore(t)
+	c.ThermalReal()
+	step := func(deg float64, want string) {
+		t.Helper()
+		c.thermalRead(battery(deg))
+		if c.ThermalLevel() != want {
+			t.Fatalf("at %g C: level %s, want %s", deg, c.ThermalLevel(), want)
+		}
+	}
+	step(30, "normal")
+	step(61, "normal")
+	if c.banner != nil || !c.thermal.offAt.IsZero() || !strings.Contains(logged.String(), "went from 30.0 to 61.0 C in one read") {
+		t.Fatalf("one wrong read: banner %+v, off at %v", c.banner, c.thermal.offAt)
+	}
+	if z := c.thermalReport()["zones"].(map[string]any)["bq27411-0"].(map[string]any); z["c"] != 30.0 || z["read"] != 61.0 {
+		t.Fatalf("dump %v", z)
+	}
+	step(31, "normal")
+	step(55, "normal")
+	step(61, "critical")
+	if c.thermal.offAt.IsZero() {
+		t.Fatal("critical, not powering off")
+	}
+	step(30, "critical")
+	step(29, "normal")
+	step(48, "hot")
+	step(25, "hot")
+	step(6553.5, "hot")
+	step(26, "hot")
+	step(26, "normal")
+
+	if err := c.SetThermal("bq27411-0", 30); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetThermal("bq27411-0", 61); err != nil || c.ThermalLevel() != "critical" {
+		t.Fatalf("simulated: level %s (%v)", c.ThermalLevel(), err)
+	}
+	if err := c.SetThermal("bq27411-0", 30); err != nil || c.ThermalLevel() != "normal" {
+		t.Fatalf("simulated: level %s (%v)", c.ThermalLevel(), err)
+	}
+	c.ThermalReal()
+}
+
+// Warm, the automatic system update neither checks nor downloads, an hour
+// later neither; it checks and installs in the tick after the phone
+// cools, not autoUpdateRetry after it last looked, as after the battery
+// saver. Before, a warm phone checked and downloaded.
+func TestThermalWarmHoldsAutoUpdate(t *testing.T) {
+	var checks, downloads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/phone.raucb" {
+			downloads.Add(1)
+			fmt.Fprint(w, "the bundle")
+			return
+		}
+		checks.Add(1)
+		fmt.Fprint(w, `{"version":"9.0.0","url":"phone.raucb"}`)
+	}))
+	defer srv.Close()
+	c := updateCore(t, "true")
+	c.cfg.UpdateURL, c.settings.AutoSystemUpdate = srv.URL, true
+	c.update.unmetered = func(then func(bool)) { then(true) }
+	c.update.install = func(url string, _ func(string)) (string, error) {
+		if resp, err := http.Get(url); err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+		return "", os.WriteFile(filepath.Join(c.update.slots, "boot"), []byte("slot=b\ngood=a\ntries=3\nbooted=a\n"), 0o644)
+	}
+	c.thermalRead(battery(43))
+	for _, skew := range []time.Duration{0, autoUpdateRetry} {
+		c.SetClockSkew(skew)
+		c.updateTick()
+		pumpUntil(t, c, func() bool { return !c.update.auto.busy })
+	}
+	if checks.Load() != 0 || downloads.Load() != 0 || c.update.state != "idle" || c.update.auto.last != "not now: the phone is warm" {
+		t.Fatalf("warm: %d checks, %d downloads, %s, %q", checks.Load(), downloads.Load(), c.update.state, c.update.auto.last)
+	}
+	c.thermalRead(battery(38))
+	c.updateTick()
+	pumpUntil(t, c, func() bool { return c.update.state == "installed" })
+	if checks.Load() != 1 || downloads.Load() != 1 || !c.updateStatus().Automatic {
+		t.Fatalf("cooled: %d checks, %d downloads", checks.Load(), downloads.Load())
+	}
+}
+
+// An automatic install the phone turns warm during stops where it goes on
+// from, paused, and Settings says it waits for the phone to cool; it
+// stays paused while warm and goes on in the tick after it cools, the
+// incremental bundle resuming. Before, it went on installing.
+func TestThermalWarmPausesAutoInstall(t *testing.T) {
+	c := updateCore(t, filepath.Join(t.TempDir(), "rauc"))
+	c.settings.AutoSystemUpdate, c.cfg.UpdateURL = true, "http://x"
+	c.update.unmetered = func(then func(bool)) { then(true) }
+	calls, _ := stoppableRauc(t, c, false)
+	c.update.offer = &updateOffer{Version: "0.8.0", URL: "http://x/full.raucb", Delta: &updateDelta{From: "0.7.0", URL: "http://x/delta.raucb"}}
+	c.startInstall(nil)
+	c.updateTick()
+	c.thermalRead(battery(43))
+	c.updateTick()
+	pumpUntil(t, c, func() bool { return c.update.state != "installing" })
+	st := c.updateStatus()
+	if c.update.paused != "the phone is warm" || st.PausedByUser || st.Available == nil ||
+		st.Paused != tr.T("The automatic update is paused while the phone is warm; it goes on once it cools down") {
+		t.Fatalf("warm: %+v (paused %q)", st, c.update.paused)
+	}
+	c.SetClockSkew(autoPauseCheck)
+	c.updateTick()
+	pumpUntil(t, c, func() bool { return !c.update.auto.busy })
+	if c.update.state != "idle" || c.update.paused != "the phone is warm" {
+		t.Fatalf("went on while warm: %s, %q", c.update.state, c.update.paused)
+	}
+	c.thermalRead(battery(38))
+	c.updateTick()
+	pumpUntil(t, c, func() bool { return c.update.state == "installed" })
+	raw, _ := os.ReadFile(calls)
+	if ran := strings.Fields(string(raw)); len(ran) != 2 || path.Base(ran[0]) != "delta.raucb" || path.Base(ran[1]) != "delta.raucb" {
+		t.Fatalf("rauc ran for %q", raw)
+	}
+}
+
+// Photo grids: warm, as under the battery saver, the loader makes the
+// thumbnails the frame shows and none ahead of the focus; cooled, the
+// next frame has those ahead made too. Before, a warm phone made them.
+func TestThermalWarmHoldsThumbnailsAhead(t *testing.T) {
+	c := loopCore(t, t.TempDir())
+	grid := photoGrid(t, c, 3*30)
+	kept := func() int {
+		c.thumbs.mu.Lock()
+		defer c.thumbs.mu.Unlock()
+		return len(c.thumbs.kept)
+	}
+	if err := c.onLoop(func() error { return c.SetThermal("bq27411-0", 43) }); err != nil {
+		t.Fatal(err)
+	}
+	frameNow(c, func() { c.sys.stack = append(c.sys.stack, grid) })
+	have, shown := gridPixels(settledFrame(t, c))
+	if have != shown || kept() != shown {
+		t.Fatalf("warm: %d of %d shown tiles with pixels, %d made", have, shown, kept())
+	}
+	if err := c.onLoop(func() error { return c.SetThermal("bq27411-0", 38) }); err != nil {
+		t.Fatal(err)
+	}
+	settledFrame(t, c)
+	if n := kept(); n != shown+3*aheadRows {
+		t.Fatalf("cooled: %d made, want %d shown and %d ahead", n, shown, 3*aheadRows)
+	}
+	_ = c.onLoop(func() error { c.ThermalReal(); return nil })
 }
 
 // The script's "thermal fps" checks what a renderer with "fps" was told,

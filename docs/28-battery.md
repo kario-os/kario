@@ -406,7 +406,7 @@ E = 升连接态 0.26 s × 1.2 W + 尾巴 T × 0.5 W + 醒着 10 s × 0.1 W（�
 
 ## 12. 发热降速
 
-> 状态：2026-11-30，开发机上单元测试 ✓（Shell、phone-paint），自测「发热降速」用模拟的温控区（[13](13-prototype.md)）；**未上真机**：6T 上有哪些温控区、读到多少度、这些阈值合不合适，都没在真机上看过（[39](39-oneplus-6t.md) §14.61）。
+> 状态：2026-11-30，开发机上单元测试 ✓（Shell、phone-paint），自测「发热降速」用模拟的温控区（[13](13-prototype.md)）；2026-12-01 起坏读数里加上 tsens 的错误码、一次跳 20 度以上的读数要下一次读数印证才算、温时也像省电模式那样让自动系统更新和预取的缩略图等着（单元测试 ✓）；**未上真机**：6T 上有哪些温控区、读到多少度、这些阈值合不合适、传感器会不会读错，都没在真机上看过（[39](39-oneplus-6t.md) §14.61）。
 
 手机热了先慢下来、暗一点，实在太热就带着提示干净地关机（`shell/thermal.go`）。
 
@@ -419,13 +419,18 @@ E = 升连接态 0.26 s × 1.2 W + 尾巴 T × 0.5 W + 醒着 10 s × 0.1 W（�
 | 电池 | 名字里有 `batt`，或以 `bq27`、`bms` 开头（6T：电量计 bq27411 的 `bq27411-0`） | 42 | 47 | 60 |
 | 外壳 | 名字里有 `skin`（6T 没有） | 40 | 44 | 55 |
 
-别的温控区（基带、内存、Wi-Fi、相机、PMIC 的）只归内核管。手机的档是所有温控区里最高的那一档：一个温控区到了上限马上升档（可以一下跳到危急），要降到它越过的那个上限以下 3 度才降一档（回差）。CPU、GPU 的上限在内核的被动触发点（GPU 85 度、CPU 的 LMh 95 度，见下）前后，危急在内核的临界点（110 度）之前；电池的危急在锂电池放电的上限 60 度；外壳的「热」是手握着觉得烫的 44 度。读数不可能是温度的（低于 -40 度或高于 150 度：电量计没校准、单位不对、内核的无效值 -274 度）算坏读数：这个温控区不算档，也就不会因它关机，日志每个温控区记一次；内核自己的临界点照常在下面。
+别的温控区（基带、内存、Wi-Fi、相机、PMIC 的）只归内核管。手机的档是所有温控区里最高的那一档：一个温控区到了上限马上升档（可以一下跳到危急），要降到它越过的那个上限以下 3 度才降一档（回差）。CPU、GPU 的上限在内核的被动触发点（GPU 85 度、CPU 的 LMh 95 度，见下）前后，危急在内核的临界点（110 度）之前；电池的危急在锂电池放电的上限 60 度；外壳的「热」是手握着觉得烫的 44 度。
+
+**不算数的读数**（`thermalCounted`）：这个温控区停在它上一次算数的读数上，档不变；开机以来还没有算数的读数时它不算档，所以一个从开机就读错的传感器不会让手机关机。内核自己的临界点照常在下面。不算数的有两种：
+
+- 坏读数（`thermalFault`，日志每个温控区记一次）：不可能是温度的（低于 -40 度或高于 150 度：电量计没校准、单位不对、内核的无效值 -274 度），和 tsens 读寄存器失败时当温度交上来的错误码。读 6T 内核的驱动（2026-12-01）：tsens v2（sdm845）的温度是 12 位带符号的十分之一度；`get_temp_tsens_valid` 把 `tsens_hw_to_mC` 读寄存器失败时返回的负错误码当温度、返回成功，`temp` 就读到 -1…-4095（千分之一度，比如 -EINVAL 是 -22，即 -0.022 度）。tsens 和电量计的温控区只读得出整十分之一度，所以这个范围里不是整十分之一度的是错误码，-0.1 度这样的照常是温度。电量计 bq27411（驱动 bq27xxx）：温度寄存器是十分之一开尔文，驱动减 2731，power_supply 再乘 100；I2C 出错时驱动返回错误码，`temp` 读不出来（那一次 Shell 没有这个温控区）；寄存器读成 0x0000、0xFFFF 是 -273.1、6280.4 度，在范围外。这两个驱动在 -40…150 度之间没有别的错误值。
+- 跳变：和这个温控区上一次算数的读数差 20 度以上（`thermalJumpC`；两次读隔 5 秒，电池不会变得这么快），先不算，日志记一行；下一次读数也在 20 度以外、同一边（还那么高，或还那么低）才算，回来了就当那一次读错了，中间夹一个坏读数也不算印证。真的变这么快的（突然满载的 CPU）晚一次读、约 5 秒才算；降温也一样，危急时一次低的读数不会取消关机。模拟的温控区（自测）设多少算多少。
 
 **各档做什么**（不改用户的设置，每一处问一句「热不热」，凉下来马上照旧）：
 
 | 档 | 做法 |
 |----|------|
-| 温 | 按键、触摸、动画时不再提 CPU 的下限（§3 的提频，`shell/boost.go`），正提着的也放下；后台任务照省电模式那样等着：不在前台的应用的任务和通讯录同步不跑（日志 `job sync of com.example.mail waits: the phone is warm`），家长检查、前台应用的任务照跑；凉下来马上跑掉等着的。睡眠的决定照旧为它们的截止时间叫醒手机：到那时多半已经凉了 |
+| 温 | 按键、触摸、动画时不再提 CPU 的下限（§3 的提频，`shell/boost.go`），正提着的也放下；省电模式让等着的（§11），温时也等着：不在前台的应用的任务和通讯录同步不跑（日志 `job sync of com.example.mail waits: the phone is warm`），家长检查、前台应用的任务照跑；自动系统更新不检查、不下载（`automatic update: not now: the phone is warm`），正在后台装的停在检查点、暂停，设置里写「手机发热，自动更新已暂停；凉下来后继续」（`shell/updateauto.go`）；照片网格不预取焦点前方的缩略图，只做显示的（`shell/thumbs.go`）。凉下来马上跑掉等着的任务，下一次例行检查就再看自动更新的条件（和省电模式结束时一样，不等一小时），下一帧又预取。用户自己点的安装、选了「今晚」的安装照常（省电模式也不管它们）。睡眠的决定照旧为任务的截止时间叫醒手机：到那时多半已经凉了 |
 | 热 | 温的那些，加上：渲染器每秒最多 30 帧（phone-paint 的 `fps`，[23](23-renderer-protocol.md)：动效每一步隔 33 毫秒，面板的模式不变）；刷新率最高 60 Hz（phone-displayd 的 `cap:heat`，[08](08-display-adaptive-refresh.md) §5）；背光暗 20%（不低于最低亮度）；提示一次「手机发热，正在降速降温」 |
 | 危急 | 亮屏，横幅「手机过热 · 正在关机降温」；10 秒后的那次读（最晚约 15 秒）还是危急就 `systemctl poweroff`，凉到危急以下 3 度就不关、横幅收起。模拟的温控区（自测）从不关机 |
 
@@ -440,14 +445,15 @@ E = 升连接态 0.26 s × 1.2 W + 尾巴 T × 0.5 W + 醒着 10 s × 0.1 W（�
 
 **高温充电**归充电器，Kario 不重复做：6T 的充电器是 PMI8998 的 SMB2（驱动 `qcom_smbx`）。读这个内核的驱动：它把快充电流固定写成 1.95 A，注释说按温度调电流要等「温度监控接上以后」，现在没接；它只把充电器硬件的电池温度状态（JEITA 的软上限、硬上限）报成充电器的 `health`（`Warm`、`Cool`、`Overheat`、`Cold`）。高温时降电流、停充是 PMI8998 硬件按自己的 JEITA 设置做的，阈值是引导程序或芯片默认留下的，驱动不设；PMI8998 自己的电量计在 6T 的设备树里是关的，硬件 JEITA 读的热敏电阻接没接在电池上也没查到。它在 6T 上实际怎样，**未上真机**（[39](39-oneplus-6t.md) §14.61 第 5 步）。
 
-**日志**：`thermal: watching cpu0-thermal (cpu), …, bq27411-0 (battery)`（没有时 `thermal: no zone of a kind the Shell watches under /sys/class/thermal; the kernel's trips alone`）；`thermal: hot (was warm): gpu-top-thermal (gpu) at 91.0 C, limits 80/90/105`；`thermal: normal (was warm): every zone under its limits`；`thermal: cooled under critical; not powering off`；`thermal: critical for 10s (…): powering off`；坏读数 `thermal: bq27411-0 (battery) reads 6553.5 C, not a temperature: left out`（每个温控区一次）。转储的 `thermal`：档、每个温控区的温度和档、告诉渲染器的帧数上限、是不是模拟的。
+**日志**：`thermal: watching cpu0-thermal (cpu), …, bq27411-0 (battery)`（没有时 `thermal: no zone of a kind the Shell watches under /sys/class/thermal; the kernel's trips alone`）；`thermal: hot (was warm): gpu-top-thermal (gpu) at 91.0 C, limits 80/90/105`；`thermal: normal (was warm): every zone under its limits`；`thermal: cooled under critical; not powering off`；`thermal: critical for 10s (…): powering off`；坏读数 `thermal: bq27411-0 (battery) reads 6553.5 C, not a temperature: not counted`（每个温控区一次）；跳变 `thermal: bq27411-0 (battery) went from 30.0 to 61.0 C in one read: counted once the next read agrees`。转储的 `thermal`（`phone-shell --dump`，`/run/phone/shell-dump.json`）：档、每个温控区算数的温度和档（这次的读数不算数时多一个 `read`，是读到的数）、告诉渲染器的帧数上限、是不是模拟的。
 
-**测试**：Shell 的 `TestZoneLevel`（升档、回差、一下跳到危急、逐级降）、`TestThermalKind`（6T 的温控区和电量计）、`TestReadZones`、`TestThermalReadsOffTheLoop`（主循环外读、5 秒一次、换了温控区以前开始的读不算）、`TestThermalWarmStopsTheBoost`、`TestThermalWarmHoldsJobs`（拿掉 `boost.go`、`jobs.go` 里的那一句，这两个失败）、`TestThermalHot`（渲染器收到 `fps` 30、新起的渲染器也收到，`cap:heat`，背光暗 20%，提示一次，回差以内不变，降到温全部恢复）、`TestThermalCritical`（横幅；凉下来不关；模拟的不关；真的关：开发机上 Shell 只说它会关）、`TestThermalFaultIsNoLevel`（坏读数不算档、只记一次、旁边好的温控区照算；原来电池卡在 6553.5 度就危急、10 秒后关机）、`TestThermalLogsTheZones`、`TestThermalFPSStep`（自测的 `thermal fps`：声明了 `fps` 的渲染器查告诉它的，文本渲染器查 Shell 给它的上限）；phone-paint 的 `a_cap_slows_the_steps_not_the_panel`、`the_shells_cap_spaces_the_steps`（30 帧时转场每一步隔 25 毫秒以上，放开后回到 17 毫秒；不处理 `fps` 时失败）。自测「发热降速」用 `thermal <类型> <度>` 模拟温控区（`shell/thermal_headless.go`）。
+**测试**：Shell 的 `TestZoneLevel`（升档、回差、一下跳到危急、逐级降）、`TestThermalKind`（6T 的温控区和电量计）、`TestReadZones`、`TestThermalReadsOffTheLoop`（主循环外读、5 秒一次、换了温控区以前开始的读不算）、`TestThermalWarmStopsTheBoost`、`TestThermalWarmHoldsJobs`（拿掉 `boost.go`、`jobs.go` 里的那一句，这两个失败）、`TestThermalHot`（渲染器收到 `fps` 30、新起的渲染器也收到，`cap:heat`，背光暗 20%，提示一次，回差以内不变，降到温全部恢复）、`TestThermalCritical`（横幅；凉下来不关；模拟的不关；真的关：开发机上 Shell 只说它会关）、`TestThermalFaultIsNoLevel`（坏读数不算档、只记一次、旁边好的温控区照算；原来电池卡在 6553.5 度就危急、10 秒后关机；255 度也在里面，范围那一半 2026-12-01 以前就有，所以它在那时的代码上已经通过）、`TestThermalTsensErrnoIsAFault`（tsens 交上来的 -EIO、-EINVAL、-ETIMEDOUT 是坏读数：热着的核还是热，只记一次，转储里有 `read`；-0.1 度照常算；原来那个核读成 0 度上下、降回正常，下一次读又提示一次）、`TestThermalJumpWaitsForTheNextRead`（电池从 30 度一次跳到 61 度：不亮屏、不准备关机，回到 31 就算了；55、61 连着两次才危急；危急时一次 30 度还是危急，再一次才降；中间夹一个坏读数不算印证；20 度以内马上算；模拟的设多少算多少；原来一次 61 度就危急、亮屏说要关机）、`TestThermalWarmHoldsAutoUpdate`、`TestThermalWarmPausesAutoInstall`（温时自动更新不检查、不下载，装到一半的停下、暂停、设置里写原因，凉下来下一次例行检查就装好；原来照常检查、下载、装）、`TestThermalWarmHoldsThumbnailsAhead`（温时照片网格只做显示的 15 格，不做前方的 12 格，凉下来做；原来照常预取）。最后五个在改之前的代码上失败；拿掉 `thermalLevel` 里凉下来时让自动更新马上再看的那一句，两个更新的测试也失败（要等一小时、一分钟）。`TestThermalCritical` 多读一次（真的温控区从 30 跳到 61 要下一次印证）。`TestThermalLogsTheZones`、`TestThermalFPSStep`（自测的 `thermal fps`：声明了 `fps` 的渲染器查告诉它的，文本渲染器查 Shell 给它的上限）；phone-paint 的 `a_cap_slows_the_steps_not_the_panel`、`the_shells_cap_spaces_the_steps`（30 帧时转场每一步隔 25 毫秒以上，放开后回到 17 毫秒；不处理 `fps` 时失败）。自测「发热降速」用 `thermal <类型> <度>` 模拟温控区（`shell/thermal_headless.go`）。
 
 **没做的**：
 
 - 阈值按 sdm845 的触发点和锂电池的常识定，没在 6T 上量过外壳温度和这些温控区的关系；6T 没有外壳温控区，**未验证**。
 - 挂起时不读，也不为它叫醒：睡着的手机不怎么发热，内核的 tsens 中断和临界点照常。
+- 读错的传感器：一直读错、又在范围里的（比如电量计一直报 61 度），只看数分不出来，照样算；读不出来的那一次（电量计的 I2C 出错）这个温控区不在，档跟着降，下一次读出来又升（危急时关机的 10 秒重新算），不像坏读数那样停在上一次；电量计自己的过热标志（bq27411 的 OT，驱动报成 `health`）没拿来互相印证。**未实现**；6T 上的传感器会不会读错**未上真机**。
 - 温的时候不停正在跑的任务（它们的唤醒本来就短）；不限后台应用的 CPU、不降应用自己的帧率（只降渲染器的）；热时不暂停相机、录像，**未实现**。
 - 状态栏没有发热的标记；危急的横幅不能取消（有意如此）。
 - 主板配置（SKU）里不能改温控区的分类和阈值，**未实现**。phone-displayd 自己的 `--thermal-zones`（`cap:thermal`，[08](08-display-adaptive-refresh.md)）和这个是两回事；有了 Shell 的档，板子不必再配它。

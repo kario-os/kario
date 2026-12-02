@@ -18,14 +18,15 @@ import (
 // server once a day and installs what it offers while the phone is on
 // Wi-Fi that is not metered (never mobile data, metered.go), has the
 // battery at least autoUpdateBattery percent full or is on the charger,
-// and is not in a call nor under the battery saver (saver.go). RAUC, and the
+// and is not in a call, under the battery saver (saver.go) nor warm
+// (thermal.go). RAUC, and the
 // incremental bundle's applier under it, run at a low CPU and I/O priority
 // (rauc.service's drop-in, phone-priority.conf). A notification then offers
 // to restart now or tonight: between nightFrom and nightTo o'clock, with
 // the screen off, no call and no alarm due within nightAlarmMargin.
 //
 // When the conditions go away while it installs (a call, the charger out
-// with the battery low, the saver, a metered network), the install stops: RAUC can
+// with the battery low, the saver, the heat, a metered network), the install stops: RAUC can
 // neither pause nor cancel, so the install fails on purpose, leaving what
 // it wrote. An incremental bundle's applier stops at a checkpoint once
 // the stop file appears (delta-hook gives it --stop); a full bundle's
@@ -181,8 +182,8 @@ func (c *Core) autoConditions(then func(why string)) {
 }
 
 // autoBlocked is what of the conditions the shell knows without looking at
-// the network: a call, the battery, the battery saver; for the night's
-// install the charger and the night (nightBlocks).
+// the network: a call, the battery, the battery saver, the heat; for the
+// night's install the charger and the night (nightBlocks).
 func (c *Core) autoBlocked() string {
 	pw := c.power()
 	switch {
@@ -194,6 +195,8 @@ func (c *Core) autoBlocked() string {
 		return fmt.Sprintf("the battery is at %d%% and not charging", pw.Level)
 	case c.saverOn():
 		return saverWhy
+	case c.thermalWarm():
+		return c.thermalHeld()
 	}
 	return ""
 }
@@ -323,6 +326,8 @@ func pauseText(why string) string {
 		return tr.T("The automatic update is paused: the battery is low; it goes on once the phone charges")
 	case why == saverWhy:
 		return tr.T("The automatic update is paused while battery saver is on; it goes on once it is off or the phone charges")
+	case strings.HasPrefix(why, thermalWhy):
+		return tr.T("The automatic update is paused while the phone is warm; it goes on once it cools down")
 	case strings.HasPrefix(why, "not enough storage"):
 		return tr.T("The automatic update is paused: storage is full; it goes on once space is freed")
 	}

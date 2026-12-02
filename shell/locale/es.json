@@ -623,6 +623,7 @@
   "The automatic update is paused during the call; it goes on afterwards": "La actualización automática está en pausa durante la llamada; continúa después",
   "The automatic update is paused: the battery is low; it goes on once the phone charges": "La actualización automática está en pausa: la batería está baja; continúa cuando el teléfono se cargue",
   "The automatic update is paused while battery saver is on; it goes on once it is off or the phone charges": "La actualización automática está en pausa mientras el ahorro de batería está activado; continúa al desactivarlo o al cargar el teléfono",
+  "The automatic update is paused while the phone is warm; it goes on once it cools down": "La actualización automática está en pausa mientras el teléfono está caliente; continúa cuando se enfríe",
   "The automatic update is paused until the phone is on Wi-Fi that is not metered": "La actualización automática está en pausa hasta que el teléfono esté en una Wi-Fi sin uso medido",
   "Tab Options": "Tab Opciones",
   "Tab Unlock": "Tab Desbloquear",

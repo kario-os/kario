@@ -152,7 +152,7 @@ func (c *Core) runJobs() {
 		why := saverWhy
 		switch {
 		case c.thermalWarm() && c.deferrable(j):
-			why = "the phone is " + c.thermal.level.String()
+			why = c.thermalHeld()
 		case !c.saverDefers(j):
 			why = c.jobNetHeld(j)
 		}

@@ -27,8 +27,9 @@ import (
 // loader keeps the surfaces it made up to its budget, the least recently
 // shown going first, so a grid gone back to shows whole in its first
 // frame; it makes the aheadRows rows past those shown too, the way the
-// focus last moved, while they fit and the battery saver is not in force
-// (saver.go: a row the focus comes to then fills in a frame later). The
+// focus last moved, while they fit, the battery saver is not in force and
+// the phone is not warm (saver.go, thermal.go: a row the focus comes to
+// then fills in a frame later). The
 // screen going off and low memory
 // close all but the ones the frame shows (docs/19-core-apps.md §2.1).
 
@@ -401,7 +402,7 @@ type thumbAhead struct {
 // focus last moved: down in a grid just come to, and away from its first
 // or last row.
 func (c *Core) aheadThumbs(grid string, photos []*mediaItem, sel, cols int) {
-	if !c.thumbSurfaces() || cols < 1 || c.saverOn() {
+	if !c.thumbSurfaces() || cols < 1 || c.saverOn() || c.thermalWarm() {
 		return
 	}
 	g, row := &c.thumbGrid, max(sel, 0)/cols

@@ -2,6 +2,7 @@ package shell
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,13 +19,17 @@ import (
 // kinds, each with its own limits (thermalLimits); zones of no kind (the
 // modem's, the PMIC's) are the kernel's alone. The phone's level is the
 // highest any zone is at; a zone goes down a level only once it is
-// thermalCoolBy degrees under the limit it crossed. A read outside
-// thermalMinC..thermalMaxC is a fault (a fuel gauge not calibrated, the
-// wrong unit, the kernel's invalid -274): logged once per zone and left
-// out, so it sets no level and never powers the phone off; the kernel's
+// thermalCoolBy degrees under the limit it crossed. A read that is a
+// fault (thermalFault: a fuel gauge not calibrated, the wrong unit, the
+// kernel's invalid -274, tsens' failed register read), logged once per
+// zone, and one more than thermalJumpC from the zone's last read that
+// counted, until the next read agrees (thermalCounted), do not count: the
+// zone stays at its last read that did, and one with none sets no level,
+// so a sensor wrong from boot never powers the phone off; the kernel's
 // own trips stay in force under it.
-//   - warm: no input boost (boost.go); apps' jobs and the contacts sync
-//     wait as under the battery saver (jobs.go);
+//   - warm: no input boost (boost.go); apps' jobs, the contacts sync, the
+//     automatic system update and the thumbnails made ahead wait as under
+//     the battery saver (jobs.go, updateauto.go, thumbs.go);
 //   - hot: also the renderer's frames at most thermalFPS a second (its
 //     "fps"), the refresh rate at most ui.StandardHz (display.go), the
 //     backlight thermalDimBy percent lower, and a toast once;
@@ -47,6 +52,11 @@ const (
 	thermalSys      = "/sys/class/thermal"
 	thermalMinC     = -40.0 // degrees
 	thermalMaxC     = 150.0
+	thermalJumpC    = 20.0
+	// thermalErrno: the kernel's MAX_ERRNO, here in millidegrees.
+	thermalErrno = 4095
+	// thermalWhy: why what a warm phone holds back waits (thermalHeld).
+	thermalWhy = "the phone is "
 )
 
 type thermalLevel int
@@ -163,8 +173,14 @@ type thermalShell struct {
 	busy    bool
 	watched string
 	logged  bool
-	// faults: the zones whose fault the log named, by directory.
+	// faults: the zones whose fault the log named, by directory; last
+	// each zone's last read that counted, jumps the read past
+	// thermalJumpC of it held back, raw the reads not counted in the last
+	// read of the zones.
 	faults map[string]bool
+	last   map[string]float64
+	jumps  map[string]float64
+	raw    map[string]float64
 	// offAt: critical, when the phone powers off (zero: it does not);
 	// notice the banner that says so.
 	offAt  time.Time
@@ -198,7 +214,7 @@ func (c *Core) checkThermal() {
 func (c *Core) thermalRead(zones []thermalZone) {
 	t := &c.thermal
 	c.thermalWatched(zones)
-	zones = c.thermalFaults(zones)
+	zones = c.thermalCounted(zones)
 	levels := map[string]thermalLevel{}
 	level, top := thermalNormal, thermalZone{}
 	for _, z := range zones {
@@ -223,22 +239,52 @@ func (c *Core) thermalRead(zones []thermalZone) {
 	}
 }
 
-// thermalFaults leaves out the zones whose read is a fault (outside
-// thermalMinC..thermalMaxC), each logged the first time.
-func (c *Core) thermalFaults(zones []thermalZone) []thermalZone {
+// thermalFault: a read of c degrees is no temperature: outside
+// thermalMinC..thermalMaxC, or a failed register read that tsens hands up
+// as the temperature (get_temp_tsens_valid: a negative errno, in
+// millidegrees). tsens v2 and a power supply's zone (a fuel gauge's) read
+// whole tenths of a degree, so a tenth between two errnos is a reading.
+func thermalFault(c float64) bool {
+	m := math.Round(c * 1000)
+	return c < thermalMinC || c > thermalMaxC || m < 0 && m >= -thermalErrno && math.Mod(m, 100) != 0
+}
+
+// thermalCounted is the zones as they count: a fault, logged the first
+// time, and a read more than thermalJumpC from the zone's last that
+// counted leave the zone at that last one (a zone with none is left out);
+// the jump counts once the next read is past thermalJumpC of it on the
+// same side too. A sensor's one wrong read (a fuel gauge's word over I2C)
+// then neither sets a level nor takes one away. Simulated zones count as
+// they are set.
+func (c *Core) thermalCounted(zones []thermalZone) []thermalZone {
 	t := &c.thermal
+	if t.last == nil {
+		t.faults, t.last, t.jumps = map[string]bool{}, map[string]float64{}, map[string]float64{}
+	}
+	t.raw = map[string]float64{}
 	var out []thermalZone
 	for _, z := range zones {
-		if z.C >= thermalMinC && z.C <= thermalMaxC {
+		last, had := t.last[z.Name]
+		jump, jumped := t.jumps[z.Name]
+		delete(t.jumps, z.Name)
+		switch {
+		case thermalFault(z.C):
+			if !t.faults[z.Name] {
+				t.faults[z.Name] = true
+				c.log.Printf("thermal: %s (%s) reads %g C, not a temperature: not counted", z.Type, z.Kind, z.C)
+			}
+		case !had || t.root != "" || math.Abs(z.C-last) <= thermalJumpC || jumped && (jump > last) == (z.C > last):
+			t.last[z.Name] = z.C
 			out = append(out, z)
 			continue
+		default:
+			t.jumps[z.Name] = z.C
+			c.log.Printf("thermal: %s (%s) went from %.1f to %.1f C in one read: counted once the next read agrees", z.Type, z.Kind, last, z.C)
 		}
-		if !t.faults[z.Name] {
-			if t.faults == nil {
-				t.faults = map[string]bool{}
-			}
-			t.faults[z.Name] = true
-			c.log.Printf("thermal: %s (%s) reads %.1f C, not a temperature: left out", z.Type, z.Kind, z.C)
+		if had {
+			t.raw[z.Name] = z.C
+			z.C = last
+			out = append(out, z)
 		}
 	}
 	return out
@@ -296,12 +342,19 @@ func (c *Core) thermalLevel(level thermalLevel) {
 	c.thermalRenderer()
 	c.checkDisplay()
 	if level < thermalWarm {
+		// The automatic system update looks again in the next tick, as
+		// once the battery saver ends (saverChanged).
+		c.update.auto.tried, c.update.pausedAt = time.Time{}, time.Time{}
 		c.runJobs()
 	}
 }
 
 // thermalWarm: the phone is warm or hotter.
 func (c *Core) thermalWarm() bool { return c.thermal.level >= thermalWarm }
+
+// thermalHeld is why what the phone holds back while warm waits, in the
+// log and Settings (pauseText).
+func (c *Core) thermalHeld() string { return thermalWhy + c.thermal.level.String() }
 
 // thermalHot: the phone is hot or hotter.
 func (c *Core) thermalHot() bool { return c.thermal.level >= thermalHot }
@@ -357,7 +410,7 @@ func (c *Core) SetThermal(typ string, celsius float64) error {
 		return err
 	}
 	if t.root != root {
-		t.root, t.zones, t.logged = root, nil, false
+		t.root, t.zones, t.logged, t.last = root, nil, false, nil
 		t.gen++
 	}
 	c.thermalRead(readZones(root))
@@ -371,7 +424,7 @@ func (c *Core) ThermalReal() {
 	if t.root != "" {
 		_ = os.RemoveAll(t.root)
 	}
-	t.root, t.zones, t.at, t.logged = "", nil, time.Time{}, false
+	t.root, t.zones, t.at, t.logged, t.last = "", nil, time.Time{}, false, nil
 	t.gen++
 }
 
@@ -379,12 +432,17 @@ func (c *Core) ThermalReal() {
 func (c *Core) ThermalLevel() string { return c.thermal.level.String() }
 
 // thermalReport is the dump's "thermal": the level, the zones as last read
-// and the renderer's cap.
+// (their degrees as they count; "read": a read that did not) and the
+// renderer's cap.
 func (c *Core) thermalReport() map[string]any {
 	t := &c.thermal
 	zones := map[string]any{}
 	for _, z := range t.read {
-		zones[z.Type] = map[string]any{"kind": z.Kind, "c": z.C, "level": t.zones[z.Name].String()}
+		zone := map[string]any{"kind": z.Kind, "c": z.C, "level": t.zones[z.Name].String()}
+		if raw, ok := t.raw[z.Name]; ok {
+			zone["read"] = raw
+		}
+		zones[z.Type] = zone
 	}
 	r := map[string]any{"level": t.level.String(), "zones": zones, "fps": t.fps, "simulated": t.root != ""}
 	if !t.offAt.IsZero() {
