@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The disk and the ramdisk of the userdata layout's test on QEMU
+"""The disks and the ramdisks of the OnePlus 6T's layouts' test on QEMU
 (qemu-userdata.sh).
 
 disk: a GPT disk with 4096-byte sectors, as the OnePlus 6T's UFS has, with
@@ -10,17 +10,28 @@ one of them, as the 6T's bootloader appends one naming its Android system
 partition by PARTUUID, finds nothing to start; each partition's PARTUUID
 is printed.
 
+abdisk: the same disk for the A/B layout (43-phone-partitions.md §3.3):
+system_a holds the image's root slot (its file system and hash tree,
+phone-verity), system_b and userdata nothing.
+
 ramdisk: what the 6T's boot image carries (phone-bootimg): a small
 uncompressed cpio archive naming the layout, then phone-initramfs; the
 board's partitions.conf, which the 6T's initramfs has from
-phone-sku-partitions, goes into the small archive.
+phone-sku-partitions, goes into the small archive. With a verity
+descriptor, the A/B boot image's (phone-abboot): the descriptor and its
+signature (<descriptor>.sig) in the small archive in place of the layout.
+
+flip: the byte at <offset> of <file> inverted, as a write over an
+unreliable cable may leave a slot.
 
 conf: the image's qemuboot.conf for the disk, which runqemu attaches as a
 SCSI disk (as the 6T's UFS is) with 4096-byte sectors; its paths made
 absolute, as it is kept beside the disk.
 
     qemu-userdata.py disk <out> <rootfs.ext4> <extra MiB>
-    qemu-userdata.py ramdisk <out> <phone-initramfs.cpio.gz>
+    qemu-userdata.py abdisk <out> <rootfs.ext4.verity>
+    qemu-userdata.py ramdisk <out> <phone-initramfs.cpio.gz> [<verity descriptor>]
+    qemu-userdata.py flip <file> <offset>
     qemu-userdata.py conf <out> <qemuboot.conf>
 """
 import configparser
@@ -40,20 +51,21 @@ MIB = 1 << 20
 ENTRIES = 128
 ENTRY = 128
 LINUX_DATA = uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4")
-# The 6T's names (sku/boards/oneplus-fajita.toml), in MiB; userdata's is
-# the root file system's and the extra.
-PARTS = [("boot_a", 4), ("boot_b", 4), ("system_a", 16), ("system_b", 16), ("userdata", None)]
+# The 6T's names (sku/boards/oneplus-fajita.toml), in MiB.
+PARTS = [("boot_a", 4), ("boot_b", 4), ("system_a", 16), ("system_b", 16), ("userdata", 64)]
 
 
-def disk(out, rootfs, extra_mib):
-    size = os.path.getsize(rootfs)
+def gpt(out, parts):
+    """The disk of parts, (name, MiB, file it holds or None) in order; a
+    file's partition is the file rounded up to a MiB and the MiB given."""
     elbas = ENTRIES * ENTRY // SECTOR
     first = MIB // SECTOR
     ents = bytearray(ENTRIES * ENTRY)
     lba = first
     spans, guids = {}, {}
-    for i, (name, mib) in enumerate(PARTS):
-        count = (mib * MIB if mib else (size + MIB - 1) // MIB * MIB + extra_mib * MIB) // SECTOR
+    for i, (name, mib, src) in enumerate(parts):
+        size = (os.path.getsize(src) + MIB - 1) // MIB * MIB if src else 0
+        count = (size + mib * MIB) // SECTOR
         e = memoryview(ents)[i * ENTRY:(i + 1) * ENTRY]
         e[0:16] = LINUX_DATA.bytes_le
         guids[name] = uuid.uuid4()
@@ -90,11 +102,21 @@ def disk(out, rootfs, extra_mib):
         f.write(ents)
         f.seek((total - 1) * SECTOR)
         f.write(header(total - 1, 1, total - 1 - elbas))
-        f.seek(spans["userdata"] * SECTOR)
-        with open(rootfs, "rb") as r:
-            shutil.copyfileobj(r, f, 16 * MIB)
-    for i, (name, _) in enumerate(PARTS):
+        for name, _, src in parts:
+            if src:
+                f.seek(spans[name] * SECTOR)
+                with open(src, "rb") as r:
+                    shutil.copyfileobj(r, f, 16 * MIB)
+    for i, (name, _, _) in enumerate(parts):
         print(f"{name}: partition {i + 1}, sector {spans[name]}, partuuid {guids[name]}")
+
+
+def disk(out, rootfs, extra_mib):
+    gpt(out, [(n, extra_mib, rootfs) if n == "userdata" else (n, mib, None) for n, mib in PARTS])
+
+
+def abdisk(out, slot):
+    gpt(out, [(n, 0, slot) if n == "system_a" else (n, mib, None) for n, mib in PARTS])
 
 
 def cpio(files):
@@ -110,15 +132,28 @@ def cpio(files):
     return bytes(out) + b"\0" * (-len(out) % 512)
 
 
-def ramdisk(out, initramfs):
+def ramdisk(out, initramfs, desc=None):
     conf = sku.partitions_conf(sku.load("boards", "oneplus-fajita")).encode()
-    head = cpio([("etc", 0o40755, b""), ("etc/phone", 0o40755, b""),
-                 ("etc/phone/layout", 0o100644, b"layout=userdata\n"),
-                 ("etc/phone/partitions.conf", 0o100644, conf)])
+    files = [("etc", 0o40755, b""), ("etc/phone", 0o40755, b"")]
+    if not desc:
+        files.append(("etc/phone/layout", 0o100644, b"layout=userdata\n"))
+    files.append(("etc/phone/partitions.conf", 0o100644, conf))
+    for name, src in (("rootfs.verity", desc), ("rootfs.verity.sig", f"{desc}.sig")) if desc else ():
+        with open(src, "rb") as f:
+            files.append(("etc/phone/" + name, 0o100644, f.read()))
     with open(out, "wb") as f, open(initramfs, "rb") as i:
-        f.write(head)
+        f.write(cpio(files))
         shutil.copyfileobj(i, f)
     sys.stdout.write(conf.decode())
+
+
+def flip(path, offset):
+    with open(path, "r+b") as f:
+        f.seek(offset)
+        old = f.read(1)[0]
+        f.seek(offset)
+        f.write(bytes([old ^ 0xff]))
+    print(f"byte {offset}: {old:#04x} -> {old ^ 0xff:#04x}")
 
 
 def conf(out, src):
@@ -137,8 +172,12 @@ def conf(out, src):
 def main(argv):
     if len(argv) == 4 and argv[0] == "disk":
         disk(argv[1], argv[2], int(argv[3]))
-    elif len(argv) == 3 and argv[0] == "ramdisk":
-        ramdisk(argv[1], argv[2])
+    elif len(argv) == 3 and argv[0] == "abdisk":
+        abdisk(argv[1], argv[2])
+    elif len(argv) in (3, 4) and argv[0] == "ramdisk":
+        ramdisk(*argv[1:])
+    elif len(argv) == 3 and argv[0] == "flip":
+        flip(argv[1], int(argv[2]))
     elif len(argv) == 3 and argv[0] == "conf":
         conf(argv[1], argv[2])
     else:

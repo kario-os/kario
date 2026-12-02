@@ -59,28 +59,52 @@ abl_noroot="$abl androidboot.slot_suffix=_a skip_initramfs rootwait ro init=/ini
 failed=0 stop_at=
 snapshot=snapshot
 
-# boot <name> <initramfs|initramfs-noroot|kernel> <seconds> <appended>:
-# one boot, its console in $w/<name>.log, the boot image's own command line
-# first (initramfs-noroot: without root=); with $stop_at set, ended once its
-# console says that (a kernel panic, after which nothing more comes); with
-# $snapshot empty, what it writes to the disk is kept.
-boot() {
+# start <name> <initramfs|initramfs-noroot|kernel|ab> <seconds> <appended>:
+# one boot started ($q), its console in $w/<name>.log, the boot image's own
+# command line first (initramfs-noroot: without root=; ab: the A/B boot
+# image's, on the A/B disk, a reboot ending the emulator); its console's
+# input from $input.
+start() {
 	case $2 in
 	initramfs) own="root=PARTLABEL=userdata" ;;
 	initramfs-noroot) own="" ;;
 	kernel) own="root=PARTLABEL=userdata rootfstype=ext4 rootwait rw" ;;
+	ab) own="root=/dev/dm-0 phone.layout=ab" ;;
 	esac
+	d=$disk
 	if [ "$2" = kernel ]; then
 		set -- "$1" "$3" "$4"
+	elif [ "$2" = ab ]; then
+		d=$abdisk
+		set -- "$1" "$3" "$4" "qemuparams=-initrd $w/abramdisk -no-reboot"
 	else
 		set -- "$1" "$3" "$4" "qemuparams=-initrd $w/ramdisk"
 	fi
 	name=$1 secs=$2 appended=$3
 	shift 3
 	echo "=== $name: $own phone.selftest=1 ... $appended" >> "$log"
-	timeout "$secs" runqemu "$conf" "$kernel" "$disk" nographic slirp $snapshot "$@" \
-		bootparams="$own phone.selftest=1 phone.selftest-only=$only $appended" < /dev/null > "$w/$name.log" 2>&1 &
+	timeout "$secs" runqemu "$conf" "$kernel" "$d" nographic slirp $snapshot "$@" \
+		bootparams="$own phone.selftest=1 phone.selftest-only=$only $appended" < "$input" > "$w/$name.log" 2>&1 &
 	q=$!
+}
+
+# finish: the boot started waited for (its exit code in rc: timeout's 124
+# when it took too long), its console in $w/<name>.txt and the log.
+finish() {
+	wait $q
+	rc=$?
+	sed 's/\x1b\[[0-9;]*m//g' "$w/$name.log" | tr -d '\r' > "$w/$name.txt"
+	cat "$w/$name.txt" >> "$log"
+	python3 "$here/qemu-console.py" files "$w/$name.log" "$w/$name" | tee -a "$log"
+}
+
+# boot <name> <kind> <seconds> <appended>: one boot (start) to its end;
+# with $stop_at set, ended once its console says that (a kernel panic,
+# after which nothing more comes); with $snapshot empty, what it writes
+# to the disk is kept.
+input=/dev/null
+boot() {
+	start "$@"
 	while [ -n "$stop_at" ] && kill -0 $q 2>/dev/null; do
 		if grep -aq "$stop_at" "$w/$name.log"; then
 			sleep 2
@@ -89,10 +113,18 @@ boot() {
 		fi
 		sleep 1
 	done
-	wait $q
-	sed 's/\x1b\[[0-9;]*m//g' "$w/$name.log" | tr -d '\r' > "$w/$name.txt"
-	cat "$w/$name.txt" >> "$log"
-	python3 "$here/qemu-console.py" files "$w/$name.log" "$w/$name" | tee -a "$log"
+	finish
+}
+
+# seen <pattern> <seconds>: whether the running boot's console says that
+# within <seconds>.
+seen() {
+	n=0
+	until grep -aq "$1" "$w/$name.log"; do
+		[ $n -lt "$2" ] && kill -0 $q 2> /dev/null || return 1
+		sleep 1
+		n=$((n + 1))
+	done
 }
 
 # selftest_result <name>: the selftest's result line, from the results its
@@ -144,6 +176,86 @@ else
 	result kernel-6t FAIL "the kernel was expected to mount system_a (sda3), the appended root="
 fi
 grep -a -h -e 'phone-initramfs:' -e 'EXT4-fs (sda5)' "$w/initramfs-6t.txt" | sed 's/^/  /' | tee -a "$log"
+
+# The A/B layout (43-phone-partitions.md §3.3), as the 6T's A/B boot image
+# has it (phone-abboot): the root slot system_a, the image's, checked
+# against the descriptor in the ramdisk; no state partition, and no
+# phone-abslot here: slot a. Its slot opens; with a byte of it flipped (a
+# write over an unreliable cable, 39-oneplus-6t.md §16.20) the start fails
+# and the phone reboots for the bootloader to count the try, which ends
+# the emulator; with phone.debug=hold (yocto/kas/ab-debug.yml) it stays up
+# instead (slot-init's debug_hold), a shell answering on the console and
+# on the USB serial console, which the emulator's own host side drives
+# through dummy_hcd as the computer on the cable would (ttyACM0); that
+# shell runs only what is typed to it.
+snapshot=snapshot stop_at=
+abdisk=$w/abdisk.rootfs.wic
+python3 "$here/qemu-userdata.py" abdisk "$abdisk" "$(readlink -f $deploy/phone-image-qemuarm64.rootfs.ext4.verity)" > "$w/abdisk.txt" || exit 1
+cat "$w/abdisk.txt" >> "$log"
+python3 "$here/qemu-userdata.py" ramdisk "$w/abramdisk" "$(readlink -f $deploy/phone-initramfs-qemuarm64.cpio.gz)" \
+	"$(readlink -f $deploy/phone-image-qemuarm64.rootfs.ext4.verity.desc)" >> "$log" || exit 1
+ab_abl=$(echo "$abl" | sed "s/$system_a/$(sed -n 's/^system_a: .*, partuuid //p' "$w/abdisk.txt")/")
+stop_at="phone-initramfs: slot a ("
+boot ab-verified ab 300 "$ab_abl"
+how=$(grep -a -o 'phone-initramfs: slot a ([^)]*, verified)' "$w/ab-verified.txt" | head -n 1)
+if [ -n "$how" ]; then
+	result ab-verified PASS "${how#phone-initramfs: }"
+else
+	result ab-verified FAIL "$(grep -a 'phone-initramfs: slot a' "$w/ab-verified.txt" | head -n 3 | tr '\n' ' ')"
+fi
+stop_at=
+slot_at=$(sed -n 's/^system_a: partition [0-9]*, sector \([0-9]*\),.*/\1/p' "$w/abdisk.txt")
+python3 "$here/qemu-userdata.py" flip "$abdisk" $((slot_at * 4096 + 1024 + 120)) | sed 's/^/system_a, its superblock: /' >> "$log"
+boot ab-reboot ab 300 "$ab_abl"
+t=$w/ab-reboot.txt
+if [ "$rc" != 124 ] && grep -aq 'phone-initramfs: slot a does not start: rebooting in 10 s' "$t" && ! grep -aq 'DEBUG HOLD' "$t"; then
+	result ab-reboot PASS "$(grep -a -m 1 -o 'phone-initramfs: slot a: [^;]*' "$t"); rebooted"
+else
+	result ab-reboot FAIL "exit code $rc; $(grep -a -e 'phone-initramfs: slot a' -e 'DEBUG HOLD' "$t" | head -n 4 | tr '\n' ' ')"
+fi
+input=$w/ab-hold.in
+mkfifo "$input"
+exec 3<> "$input"
+start ab-hold ab 600 "$ab_abl phone.debug=hold"
+if ! seen 'phone-initramfs: DEBUG HOLD' 300; then
+	result ab-hold FAIL "no DEBUG HOLD; $(grep -a -e 'phone-initramfs: slot a' -e 'rebooting' "$w/ab-hold.log" | head -n 3 | tr '\n' ' ')"
+else
+	sleep 30
+	if kill -0 $q 2> /dev/null; then
+		result ab-hold PASS "$(grep -a -m 1 -o 'DEBUG HOLD: [^)]*)' "$w/ab-hold.log"); up 30 s later"
+	else
+		result ab-hold FAIL "the emulator ended within 30 s of the hold"
+	fi
+	cat >&3 << 'EOF'
+echo console-$((6 * 7))-$(tty)
+EOF
+	if seen 'console-42-/dev/console' 30; then
+		result ab-hold-console PASS "the shell on the console answered"
+	else
+		result ab-hold-console FAIL "no answer on the console"
+	fi
+	cat >&3 << 'EOF'
+mkdir -p /tmp; i=0; while [ ! -c /dev/ttyACM0 ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+{ stty raw -echo; cat; } < /dev/ttyACM0 > /tmp/acm &
+sleep 2; echo > /dev/ttyACM0; sleep 2; echo 'echo usb-$((6 * 7))-$(tty)' > /dev/ttyACM0; sleep 5
+echo acm-$((3 * 3))-begin; cat /tmp/acm; echo acm-$((3 * 3))-end
+EOF
+	seen 'acm-9-end' 60
+	sed -n '/acm-9-begin/,/acm-9-end/p' "$w/ab-hold.log" | tr -d '\r' > "$w/ab-hold.acm"
+	if ! grep -aq 'usb-42-/dev/ttyGS0' "$w/ab-hold.acm"; then
+		result ab-hold-usb FAIL "$(grep -a -m 1 -o -e 'USB serial console up on [^ ]*' -e 'no USB device controller.*' -e 'no USB serial function.*' -e 'the USB serial console does not start.*' "$w/ab-hold.log" | tr -d '\r'); no answer from ttyGS0"
+	elif grep -aq -e 'syntax error' -e 'not found' "$w/ab-hold.acm"; then
+		result ab-hold-usb FAIL "the shell on ttyGS0 ran what ttyACM0 echoed back as it opened: $(grep -a -m 1 -e 'syntax error' -e 'not found' "$w/ab-hold.acm")"
+	else
+		result ab-hold-usb PASS "$(grep -a -m 1 -o 'USB serial console up on [^ ]*' "$w/ab-hold.log" | tr -d '\r'); the shell on ttyGS0 answered from ttyACM0, and ran nothing else"
+	fi
+fi
+kill $q 2> /dev/null
+finish
+exec 3>&-
+grep -a -h -e 'phone-initramfs:' -e 'verity' "$w/ab-verified.txt" "$w/ab-reboot.txt" "$w/ab-hold.txt" | sed 's/^/  /' | tee -a "$log"
+rm -f "$abdisk" "$input"
+input=/dev/null
 
 # After an unclean shutdown (43-phone-partitions.md §8.7): userdata damaged
 # with debugfs, its journal marked still to recover as a power cut leaves

@@ -42,12 +42,17 @@ log() { echo "phone-initramfs: $*" > /dev/kmsg; }
 # debug_hold <why>: with phone.debug=hold on the command line (first tries of
 # a layout on a phone, yocto/kas/ab-debug.yml), a start that fails stays up
 # instead of rebooting: the bootloader counts no further try, the reason stays on the
-# screen (console=tty0), and a shell waits on a USB serial console (the
-# computer's /dev/ttyACM0). Returns at once without phone.debug=hold.
+# screen (console=tty0), and a shell waits on the console (the command line's
+# last console=, a serial port where that is one) and on a USB serial console
+# (the computer's /dev/ttyACM0). Returns at once without phone.debug=hold.
 debug_hold() {
 	grep -qw 'phone.debug=hold' /proc/cmdline || return 0
 	log "DEBUG HOLD: $1"
-	log "not rebooting; a shell is on the USB serial console (picocom /dev/ttyACM0 on the computer); hold power to restart"
+	log "not rebooting; a shell is on the console and on the USB serial console (picocom /dev/ttyACM0 on the computer, then Enter); hold power to restart"
+	while :; do
+		sh -i < /dev/console > /dev/console 2>&1
+		sleep 1
+	done &
 	grep -q ' /sys/kernel/config ' /proc/mounts || mount -t configfs configfs /sys/kernel/config
 	g=/sys/kernel/config/usb_gadget/kario-debug
 	udc=
@@ -59,19 +64,28 @@ debug_hold() {
 		[ -n "$udc" ] || sleep 1
 		i=$((i + 1))
 	done
-	if [ -n "$udc" ] && mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/acm.GS0; then
+	if [ -z "$udc" ]; then
+		log "no USB device controller after 30 s: no USB serial console"
+	elif mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/acm.GS0; then
 		echo 0x1d6b > $g/idVendor
 		echo 0x0104 > $g/idProduct
 		echo Kario > $g/strings/0x409/manufacturer
 		echo "Kario initramfs debug console" > $g/strings/0x409/product
 		echo "debug" > $g/configs/c.1/strings/0x409/configuration
 		[ -e $g/configs/c.1/acm.GS0 ] || ln -s $g/functions/acm.GS0 $g/configs/c.1/
-		echo "$udc" > $g/UDC && log "USB serial console up on $udc"
+		if echo "$udc" > $g/UDC; then
+			log "USB serial console up on $udc"
+		else
+			log "the USB serial console does not start on $udc"
+		fi
 	else
-		log "no USB device controller: no serial console, the screen only"
+		log "no USB serial function in the kernel (USB_CONFIGFS_ACM): no USB serial console"
 	fi
+	# The shell starts on a line from the computer: a prompt waiting on the
+	# cable reaches the computer's tty as it opens, before picocom makes it
+	# raw, and is echoed back to the shell as commands.
 	while :; do
-		[ -c /dev/ttyGS0 ] && sh -i < /dev/ttyGS0 > /dev/ttyGS0 2>&1
+		[ -c /dev/ttyGS0 ] && read -r _ < /dev/ttyGS0 && sh -i < /dev/ttyGS0 > /dev/ttyGS0 2>&1
 		sleep 1
 	done
 }
