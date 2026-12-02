@@ -294,8 +294,22 @@ func main() {
 		return string(raw)
 	}
 	// reload fetches the catalogue and the takedowns, then the installed
-	// apps; then runs once all three are in.
-	reload := func(show func(ui.Screen), then func()) {
+	// apps; then runs once all three are in. One runs at a time: the
+	// system refuses a catalogue issued before one it has checked
+	// (pkg.catalog), and of two fetched at once the older may come back
+	// last and empty the page's. One asked meanwhile runs after it, once
+	// for all asked; queued holds their thens.
+	var queued []func()
+	again := false
+	var reload func(show func(ui.Screen), then func())
+	reload = func(show func(ui.Screen), then func()) {
+		if pg.fetching > 0 {
+			again = true
+			if then != nil {
+				queued = append(queued, then)
+			}
+			return
+		}
 		pg.fetching++
 		app.Update(pg.screen())
 		go func() {
@@ -309,6 +323,15 @@ func main() {
 						show(pg.screen())
 						if then != nil {
 							then()
+						}
+						if again {
+							thens := queued
+							again, queued = false, nil
+							reload(show, func() {
+								for _, f := range thens {
+									f()
+								}
+							})
 						}
 					})
 				}
@@ -388,6 +411,9 @@ func main() {
 	download := func(e entry, auto bool) {
 		key := e.ID + "@" + e.Version
 		if fetching[key] {
+			if auto {
+				log.Printf("background updates: %s %s: already downloading", e.ID, e.Version)
+			}
 			return
 		}
 		fetching[key] = true
@@ -443,16 +469,32 @@ func main() {
 			})
 		}()
 	}
+	// autoUpdate is the updates job's run; the log says why it updates
+	// nothing (the selftest prints the log of a case that fails).
 	autoUpdate := func() {
 		var v map[string]any
 		app.Go(ui.CapAppSettings, nil, &v, func(error) {
 			if on, ok := v["auto_update"].(bool); ok && !on {
+				log.Printf("background updates: turned off in the store's settings")
 				return
 			}
+			if pg.catalogErr != "" {
+				log.Printf("background updates: no catalogue: %s", pg.catalogErr)
+				return
+			}
+			n := 0
 			for _, e := range pg.catalog {
-				if have := pg.version(e.ID); have != "" && newer(e.Version, have) && pg.revoked[e.ID] == "" {
+				switch have := pg.version(e.ID); {
+				case have == "" || !newer(e.Version, have):
+				case pg.revoked[e.ID] != "":
+					log.Printf("background updates: %s %s: taken down by the store", e.ID, e.Version)
+				default:
+					n++
 					download(e, true)
 				}
+			}
+			if n == 0 {
+				log.Printf("background updates: nothing newer (%d in the catalogue, %d installed)", len(pg.catalog), len(pg.installed))
 			}
 		})
 	}

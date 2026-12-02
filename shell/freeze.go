@@ -3,6 +3,7 @@ package shell
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -116,9 +117,13 @@ func (c *Core) inCall(a *App) bool {
 	return false
 }
 
+// procReportLog is how many lines of an app's own log ProcReport shows.
+const procReportLog = 6
+
 // ProcReport describes every app process for a failed selftest: whether it
-// said hello, what it is executing (still phone-sandbox, or the app), and
-// where the kernel has it waiting.
+// said hello, what it is executing (still phone-sandbox, or the app),
+// where the kernel has it waiting, its jobs, and the last lines of its own
+// log (what it did with a job, which the Shell's log does not say).
 func (c *Core) ProcReport() []string {
 	var out []string
 	for _, a := range c.apps {
@@ -138,6 +143,17 @@ func (c *Core) ProcReport() []string {
 		if !a.ready {
 			for _, l := range strings.Split(read("stack"), "\n") {
 				out = append(out, "    "+l)
+			}
+		}
+		for _, j := range c.jobs {
+			if j.App == a.M.ID {
+				out = append(out, fmt.Sprintf("    job %s: runs=%d next=%s retry=%v held=%q", j.ID, j.Runs,
+					j.Next.Sub(c.now()).Round(time.Second), j.Retry, j.held))
+			}
+		}
+		for _, l := range logTail(filepath.Join(c.cfg.RunDir, a.M.ID+".log"), procReportLog) {
+			if l != "" {
+				out = append(out, "    log: "+l)
 			}
 		}
 	}
