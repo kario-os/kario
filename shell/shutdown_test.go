@@ -264,10 +264,7 @@ func TestShutdownEndsHelpers(t *testing.T) {
 		t.Setenv("PHONE_WEBVIEW", webview)
 		before := children()
 		c := loopCore(t, t.TempDir())
-		if err := c.onLoop(func() error {
-			_, err := c.webProcFor(c.appByID("com.test.sys"))
-			return err
-		}); err != nil {
+		if err := c.onLoop(func() error { return frontWebProc(c) }); err != nil {
 			t.Fatal(err)
 		}
 		checkShutdown(t, loopShutdown(c), before, pid())
@@ -350,8 +347,7 @@ func TestShutdownEndsHelpers(t *testing.T) {
 			if err := startSharing(c, ""); err != nil {
 				return err
 			}
-			_, err := c.webProcFor(c.appByID("com.test.sys"))
-			return err
+			return frontWebProc(c)
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -379,6 +375,24 @@ func startSharing(c *Core, mode string) error {
 	c.usb.prompt.onYes()
 	if c.usb.helper == nil {
 		return errors.New("sharing started no helper")
+	}
+	return nil
+}
+
+// frontWebProc starts the web process of loopCore's app, on the loop. The
+// Shell starts one only for the app in front showing a web node, and its
+// housekeeping (each tick) stops one whose app is not running: so the app
+// runs in front, and the housekeeping runs once here.
+func frontWebProc(c *Core) error {
+	a := c.appByID("com.test.sys")
+	a.running, c.fg = true, a
+	p, err := c.webProcFor(a)
+	if err != nil {
+		return err
+	}
+	c.expire(0)
+	if p.ended {
+		return errors.New("the housekeeping stopped the web process")
 	}
 	return nil
 }
