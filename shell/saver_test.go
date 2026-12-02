@@ -2,8 +2,10 @@ package shell
 
 import (
 	"fmt"
+	"image"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kario-os/kario/push"
+	"github.com/kario-os/kario/tools/prebuilt"
 	"github.com/kario-os/kario/ui"
 )
 
@@ -41,32 +44,48 @@ func saverParts(c *Core, want bool) []string {
 	check("saverOn", c.saverOn())
 	check("motion", c.motion() == motionReduced)
 	check("screen timeout", c.screenTimeout() == saverScreenOff*time.Second)
-	check("status bar", c.frameStatus().Saver)
-	check("text status bar", strings.Contains(c.statusMarks(0), saverMark))
 	check("settings.get", c.settingsGet()["saver"].(map[string]any)["in_force"] == true)
 	return wrong
 }
 
+// saverMarks are the status bars that do not mark the battery saver as
+// want says.
+func saverMarks(c *Core, want bool) []string {
+	var wrong []string
+	if c.frameStatus().Saver != want {
+		wrong = append(wrong, "status bar")
+	}
+	if strings.Contains(c.statusMarks(0), saverMark) != want {
+		wrong = append(wrong, "text status bar")
+	}
+	return wrong
+}
+
 // Manual: on, every part follows it, none of the user's settings is
-// written; on external power it is on but not in force; charging from
-// below 90% to 90% turns it off. Before, there was no battery saver.
+// written; on external power it is on but not in force, and the status
+// bars still mark it (they did not: report 016, a 6T on its USB cable);
+// charging from below 90% to 90% turns it off. Before, there was no
+// battery saver.
 func TestBatterySaverManual(t *testing.T) {
 	c, logged := saverCore(t)
 	mustSet(t, c, ui.SettingScreenOff, 60)
 	before := c.settings
-	if wrong := saverParts(c, false); len(wrong) > 0 {
+	if wrong := append(saverParts(c, false), saverMarks(c, false)...); len(wrong) > 0 {
 		t.Fatalf("in force before it was turned on: %v", wrong)
 	}
 	mustSet(t, c, ui.SettingBatterySaver, 1)
-	if wrong := saverParts(c, true); len(wrong) > 0 {
+	if wrong := append(saverParts(c, true), saverMarks(c, true)...); len(wrong) > 0 {
 		t.Fatalf("on, these do not follow it: %v", wrong)
 	}
 	c.SetPower(Power{Level: 50, Charging: true, Plug: true})
 	if wrong := saverParts(c, false); len(wrong) > 0 || !c.settings.BatterySaver {
 		t.Fatalf("on external power, in force: %v (on: %v)", wrong, c.settings.BatterySaver)
 	}
+	if wrong := saverMarks(c, true); len(wrong) > 0 {
+		t.Fatalf("on external power, waiting, these do not mark it: %v", wrong)
+	}
 	c.SetPower(Power{Level: 50, Plug: true})
-	if wrong := saverParts(c, true); len(wrong) > 0 {
+	if wrong := append(saverParts(c, true), saverMarks(c, true)...); len(wrong) > 0 {
 		t.Fatalf("unplugged, not back: %v", wrong)
 	}
 	_ = c.settingsSet(ui.SettingMotion, 2)
@@ -85,8 +104,11 @@ func TestBatterySaverManual(t *testing.T) {
 	if c.settings.BatterySaver {
 		t.Fatal("still on, charged to 90%")
 	}
+	if wrong := saverMarks(c, false); len(wrong) > 0 {
+		t.Fatalf("off at 90%%, these still mark it: %v", wrong)
+	}
 	c.SetPower(Power{Level: 90, Plug: true})
-	if wrong := saverParts(c, false); len(wrong) > 0 {
+	if wrong := append(saverParts(c, false), saverMarks(c, false)...); len(wrong) > 0 {
 		t.Fatalf("off, these did not come back: %v", wrong)
 	}
 	if after := c.settings; after.ScreenOff != before.ScreenOff || after.Motion != before.Motion || after.RefreshRate != before.RefreshRate {
@@ -108,6 +130,59 @@ func TestBatterySaverManual(t *testing.T) {
 			t.Errorf("no %q in the log:\n%s", line, logged.String())
 		}
 	}
+}
+
+// The battery saver's mark in pixel snapshots of phone-paint (built here:
+// make paint; skipped without it), through the frames and their patches:
+// on, the status bar's battery turns the warning colour (warm in every
+// theme) and nothing else changes, off external power and on it alike. On
+// external power nothing changed before.
+func TestBatterySaverMarkOnPhonePaint(t *testing.T) {
+	dev, _ := DeviceByID("bar-t9")
+	c, g, snaps := paintCore(t, prebuilt.Paint(t), dev)
+	status, _ := paintBars(t)
+	bar := int(math.Ceil(status * dev.Scale))
+	shot := func(name string) image.Image {
+		t.Helper()
+		c.Render()
+		if err := g.Snap(name); err != nil {
+			t.Fatal(err)
+		}
+		img, err := readPNG(filepath.Join(snaps, name+".png"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+	for _, plugged := range []bool{false, true} {
+		what := fmt.Sprintf("battery-saver-plugged-%v", plugged)
+		c.SetPower(Power{Level: 50, Charging: plugged, Plug: true})
+		mustSet(t, c, ui.SettingBatterySaver, 0)
+		off := shot(what + "-off")
+		mustSet(t, c, ui.SettingBatterySaver, 1)
+		on := shot(what + "-on")
+		solid := 0
+		r := off.Bounds()
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			for x := r.Min.X; x < r.Max.X; x++ {
+				r0, g0, b0, _ := off.At(x, y).RGBA()
+				r1, g1, b1, _ := on.At(x, y).RGBA()
+				if r0 == r1 && g0 == g1 && b0 == b1 {
+					continue
+				}
+				if y >= bar || x < r.Dx()/2 || r1 <= b1 {
+					t.Fatalf("%s: (%d, %d) is %v, not the warning colour of the status bar's battery", what, x, y, on.At(x, y))
+				}
+				if (r1>>8)-(b1>>8) >= 0x80 {
+					solid++
+				}
+			}
+		}
+		if solid < 100 {
+			t.Errorf("%s: %d pixels of the battery in the warning colour", what, solid)
+		}
+	}
+	mustSet(t, c, ui.SettingBatterySaver, 0)
 }
 
 // Automatic: on at the level set (15% by default), once a discharge:

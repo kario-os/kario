@@ -146,8 +146,8 @@ type FrameStatus struct {
 	// VoLTE: calls go over VoLTE (registered on 4G or 5G with IMS
 	// registered): a mark left of the network type where the bar has room.
 	VoLTE bool `json:"volte,omitempty"`
-	// Saver: the battery saver is in force (saver.go): the battery takes
-	// the warning colour.
+	// Saver: the battery saver is on (saver.go), in force or waiting on
+	// external power: the battery takes the warning colour.
 	Saver bool `json:"saver,omitempty"`
 }
 
@@ -513,7 +513,7 @@ func (c *Core) frameStatus() FrameStatus {
 	s.LocationBg = s.Location && c.locatingBg()
 	s.VPN = c.vpnUp()
 	s.Hotspot = c.hotspot.on
-	s.Saver = c.saverOn()
+	s.Saver = c.saverMarked()
 	if m := c.soundMode(); m != ui.SoundRing {
 		s.Sound = m
 	}

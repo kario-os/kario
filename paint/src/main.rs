@@ -2420,6 +2420,48 @@ mod tests {
         assert_eq!(shown(&mut gpu, &layers, &plain, &mut st), screen, "all off again");
     }
 
+    // The battery saver's mark composed on the GPU, the OnePlus 6T's path
+    // (report 016): the battery in the warning colour is the CPU path's
+    // picture byte for byte, on external power too, and the saver turned
+    // on or off repaints only in the status bar.
+    #[test]
+    fn the_gpu_composes_the_battery_saver_as_the_cpu_path() {
+        let Ok(fonts) = canvas::Fonts::load() else {
+            eprintln!("no fonts: skipped");
+            return;
+        };
+        let fonts: &'static canvas::Fonts = Box::leak(Box::new(fonts));
+        let (w, h, s) = (480, 640, 2.0);
+        let Ok(mut g) = gpu::Gpu::headless(w, h) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let frame = |saver: bool, charging: bool| -> frame::Frame {
+            let status = serde_json::json!({"time": "10:00", "net": "4G", "signal": 3, "battery": 50, "percent": true, "charging": charging, "saver": saver});
+            serde_json::from_value(serde_json::json!({"screen": "a/battery", "title": "Battery", "status": status, "body": [{"kind": "item", "title": "Battery saver", "focused": true}]})).unwrap()
+        };
+        let mut st = paint::State::default();
+        let mut layers = gpu::layers(gpu::Ask::Compose, w, h, fonts);
+        let mut last: Option<(bool, bool, Vec<u8>)> = None;
+        for (saver, charging) in [(false, false), (true, false), (false, false), (true, true), (false, true)] {
+            let f = frame(saver, charging);
+            let damaged = redraw(&mut layers, w, h, s, fonts, &f, &mut st);
+            g.compose(&mut layers).unwrap();
+            let screen = g.read(gpu::Pic::Screen(g.front()));
+            let mut cv = canvas::Canvas::new(w, h, s, fonts);
+            paint::draw(&mut cv, &f, &mut paint::State::default());
+            assert!(screen[..] == cv.pm.data()[..], "saver {saver}, charging {charging}: not the CPU path's picture");
+            if let Some((was, plugged, before)) = &last {
+                if *plugged == charging {
+                    assert!(*was != saver && screen != *before, "saver {saver}, charging {charging}: the battery did not change");
+                    let bar = (design::STATUS_H * s).ceil() as usize;
+                    assert!(!damaged.is_empty() && damaged.iter().all(|r| r.y1 <= bar), "saver {saver}, charging {charging}: damaged {damaged:?}");
+                }
+            }
+            last = Some((saver, charging, screen));
+        }
+    }
+
     // A burst's line on a panel says how many page flips it asked for and
     // saw complete so far, also when the burst was a single frame and
     // PHONE_PAINT_TRACE reports none of it (yocto/qemu-gui-drive.py).

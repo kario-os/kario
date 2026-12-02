@@ -186,7 +186,8 @@ pub struct Status {
     pub speed: String,
     /// The sound mode when it is not ring: "vibrate", "silent".
     pub sound: String,
-    /// The battery saver is in force: the battery takes the warning colour.
+    /// The battery saver is on (in force, or waiting on external power):
+    /// the battery takes the warning colour.
     pub saver: bool,
 }
 

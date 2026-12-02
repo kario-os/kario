@@ -146,7 +146,7 @@ Shell 自己也数：转储的 `screen_off_wakes` 是熄屏以来它的定时器
 | 息屏时间 | 设置 › 键盘锁 › 息屏 选 30 分钟，那一行写着「更耗电：屏幕最费电」，电池页提醒「要 30 分钟 不按键屏幕才熄灭」；29 分钟时屏还亮，30 分钟时熄屏。开发机 ✓（2026-11-29） |
 | 开发者选项「充电时屏幕常亮」 | 开发者模式下经命令面板打开开发者选项、打开它；插着电时状态栏「● 充电时屏幕常亮」，一个小时不熄屏；电源键照样熄屏；拔掉电源照常超时；关掉开发者模式时它跟着关。开发机 ✓（2026-11-29） |
 | 开发者选项「连着信任的电脑时不休眠」 | 打开后插线、信任，状态栏「● 为电脑保持唤醒」，熄屏后醒着的原因是 `trusted computer (developer option)`；拔线后 15 秒内挂起；关掉它再信任，电脑没在用，照样挂起（开发机上模拟的线和模拟的挂起 ✓，2026-11-29；模拟器上 dummy_hcd **还没跑过**） |
-| 省电模式（§11） | 设置 › 电池里打开、关掉，那一行说它在做什么，接着电源时写「暂停」；打开时 15 秒不按键熄屏，关掉后 16 秒还亮；电量到 15% 自己打开、提示；在 15% 以下关掉后到 10% 不再自己打开，充过电再降就打开。2026-11-30 开发机 ✓（`KARIO_E2E_PART=power` 的 `TestSelftestScenario`，两遍；`make selftest` 没排到测试锁，**未跑**） |
+| 省电模式（§11） | 设置 › 电池里打开、关掉，那一行说它在做什么，接着电源时写「暂停」；开着时状态栏有 🍃，接着电源时也有（2026-12-01 加），关掉后没有；打开时 15 秒不按键熄屏，关掉后 16 秒还亮；电量到 15% 自己打开、提示；在 15% 以下关掉后到 10% 不再自己打开，充过电再降就打开。2026-11-30 开发机 ✓（`KARIO_E2E_PART=power` 的 `TestSelftestScenario`，两遍；`make selftest` 没排到测试锁，**未跑**） |
 | 系统更新：省电模式开着时自动更新不检查、不下载（§11，在 `#part update`） | 模拟的 A/B 手机，服务器有 9.0.0：打开省电模式和自动更新，Shell 说 `not now: battery saver`；快进一小时还是这样；关掉省电模式，下一次例行检查就在后台装好 9.0.0 |
 | Shell 的 `TestBatterySaver*`、设置的 `TestBatterySaverRows`、phone-paint 的 `the_battery_saver_colours_the_battery`（§11） | 见 §11「测试」 |
 | Shell 的 `TestScreenOffLongChoices`、`TestStayAwakeWhileCharging`、`TestUSBAwakeOption`、`TestTrustedComputerAwakeOnlyWhileInUse`，设置的 `TestLongScreenOffCostsBattery`、`TestDevOptionsRowAndPage`、`TestDevOptionsToggle`（§3「信任的电脑连着时」、§4、§4.1） | 600、1800 秒设得进，900、600.5、−1 不行，0 是默认；1800 秒时 29 分钟还亮、30 分钟熄屏；「充电时屏幕常亮」在九宫格、全键盘、横屏全键盘、触屏、翻盖上一样：插着电一小时不熄屏、电源键和合盖照样熄屏、拔电照常超时、状态栏和日志；「连着信任的电脑时不休眠」：没开发者模式设不上，熄屏不挂起，14%、19% 放手、20% 又保持，拔线、信任结束、关掉开发者模式就挂起，日志和状态栏；两个都关时空闲的电脑不挡挂起，助手的 I/O 计数动了、读不到、开发者请求在跑或刚结束时挡 1 分钟；设置里开发者选项那一行只在开发者模式下有，开关、「现在」的说明、10 和 30 分钟那两行和电池页的提醒。旧代码上都失败（没有这些设置；空闲的电脑也一直挡着挂起） |
@@ -359,7 +359,7 @@ E = 升连接态 0.26 s × 1.2 W + 尾巴 T × 0.5 W + 醒着 10 s × 0.1 W（�
 
 ## 11. 省电模式
 
-> 状态：2026-11-30，开发机上单元测试 ✓（Shell、设置、phone-paint），自测「省电模式」见 §5；同一天起自动系统更新、照片网格预取的缩略图也等着它，商店的更新检查本来就是等着它的后台任务（单元测试 ✓，自测「系统更新：省电模式开着时自动更新不检查、不下载」）；**未上真机**：6T 上省下多少电没有量过（[39](39-oneplus-6t.md) §14.49）。
+> 状态：2026-11-30，开发机上单元测试 ✓（Shell、设置、phone-paint），自测「省电模式」见 §5；同一天起自动系统更新、照片网格预取的缩略图也等着它，商店的更新检查本来就是等着它的后台任务（单元测试 ✓，自测「系统更新：省电模式开着时自动更新不检查、不下载」）；2026-12-01 起接着电源时状态栏也标着它（下面「状态栏」一行；单元测试和 phone-paint 的像素快照 ✓，GPU 合成的路径在开发机的 llvmpipe 上 ✓）；**未上真机**：6T 上省下多少电没有量过，状态栏的标在 6T 上没再看过（[39](39-oneplus-6t.md) §14.49）。
 
 像安卓的「省电模式」、iOS 的「低电量模式」：用户在设置 › 电池里打开，或者没接电源时电量降到设定的百分比自己打开（`shell/saver.go`）。
 
@@ -369,7 +369,7 @@ E = 升连接态 0.26 s × 1.2 W + 尾巴 T × 0.5 W + 醒着 10 s × 0.1 W（�
 |------|----------|
 | 设置 › 电池 › 省电模式 | 用户打开、关掉（`settings.set` 的 `battery_saver`，1 开、0 关） |
 | 没接电源，电量降到设定值（默认 15%，可选 5%、10%、15%、20%、30%、从不，`battery_saver_at`，0 是从不） | 自己打开，提示「省电模式已开启：电量 15%」；每次放电只自己开一次：在这个电量以下被用户关掉，电量再低也不再自己打开，充过电才会（这个状态存在设置里，Shell 重启也记得） |
-| 接着电源 | 开关不变，但不起作用（状态栏照常，设置里写「已开启，接着电源时暂停」）；拔掉电源又起作用 |
+| 接着电源 | 开关不变，但不起作用（状态栏照样标着它，设置里写「已开启，接着电源时暂停」）；拔掉电源又起作用 |
 | 充电时电量从 90% 以下升到 90% | 自己关掉（像安卓 10 起的做法；iOS 是 80%）。接着电源、电量已经在 90% 以上时用户打开的，不会马上关 |
 
 开发机的模拟电池（82%）不让它自己打开；自测的 `power` 设的电量照真的算。
@@ -388,13 +388,13 @@ E = 升连接态 0.26 s × 1.2 W + 尾巴 T × 0.5 W + 醒着 10 s × 0.1 W（�
 | 系统推送的心跳 | 不改：pushd 学到的已经是网络留得住连接的最长间隔（最长 28 分钟，[21](21-push.md) §2），再长连接会被运营商的 NAT 断掉，重连（TCP 加 TLS 握手）比心跳费电，推送也会丢 |
 | 位置 | 不在前台的应用拿不到位置：`location.get`、`location.watch` 回 `location is for the foreground app only while battery saver is on`（`ui.ErrLocationSaver`；没被允许「始终」的应用照旧回 `ErrLocationBackground`），正在看位置的后台应用停下，不再因为看位置而不冻结；省电模式一结束，因此被冻结的应用被叫醒，接着看。前台应用照常；家长远程管理问位置照常 |
 | 息屏 | 最多 15 秒不按键就息屏（设置的更短就照设置；模拟器慢渲染器的 `PHONE_SCREEN_OFF` 更长时照它）；最后 5 秒照旧先调暗 |
-| 状态栏 | phone-paint 把电池画成警示色（电量低时也是，像 iOS 的黄色电池），文本渲染器在电池左边写 🍃（帧里状态栏的 `saver`，[23](23-renderer-protocol.md)）；不认它的渲染器照常画电池 |
+| 状态栏 | phone-paint 把电池画成警示色（电量低时也是，像 iOS 的黄色电池），文本渲染器在电池左边写 🍃（帧里状态栏的 `saver`，[23](23-renderer-protocol.md)）；不认它的渲染器照常画电池。这一条跟着开关走：接着电源、省电模式在等着时也标（像 iOS 充电时的黄色电池），关掉（或充到 90% 自己关）才不标。2026-12-01 以前只在起作用时标，6T 接着电脑的 USB 线时（调试一直接着）开着也看不出来（测试报告 016 §2.7） |
 
 **设置**（`apps/settings/battery.go`）：电池页「省电模式」一节：开关（写着它现在在做什么：「已开启：减少动画、降低刷新率、暂缓后台任务和后台定位，15 秒后息屏」，或「已开启，接着电源时暂停」），下面是自己打开的电量（「电量 15% 时自动开启」……「从不自动开启」），再下面一行说明。设置首页电池那一行起作用时写「12% · 省电模式」；显示与亮度 › 刷新率的封顶写「省电模式：现在最高 60 Hz」。`settings.get` 的 `saver`：`{on, in_force, at, at_choices, off_at, timeout}`（[22](22-developer-api.md) §4.5）。
 
 **日志**：`battery saver: on (the user)`、`battery saver: on by itself (battery at 15%, set to turn on at 15%)`、`battery saver: off (charged to 90%)`、`battery saver: in force`、`battery saver: not in force (external power)`（或 `(off)`）；任务等着时一行 `job sync of com.example.mail waits: battery saver`；自动系统更新 `automatic update: not now: battery saver`，装到一半时 `automatic update: stopping: battery saver`、`automatic update: paused (battery saver)`。
 
-**测试**：Shell 的 `TestBatterySaverManual`（每一处跟着它；接着电源不起作用；充到 90% 自己关；用户的设置没被改；日志）、`TestBatterySaverTurnsOnByItself`（16% 不开、15% 开并提示；关掉后 14% 不再开，重读设置后 13% 也不开；充过电再开；7%、10.5% 设不进；从不；设成 30% 马上开）、`TestBatterySaverDefersJobs`（后台应用的任务和通讯录同步不跑、不叫醒手机，前台应用的任务和家长检查照跑，结束后跑掉；拿掉睡眠决定里的那一句，测试失败：截止时间早过了，手机说「马上有事」一直不睡）、`TestBatterySaverKeepalive`（10 分钟的心跳 20 分钟才单独醒，每小时 3 次，前台的照旧）、`TestBatterySaverLocation`（后台拿不到、原因是省电模式，没被允许「始终」的原因照旧，冻结的应用在结束时被叫醒、接着看；拿掉叫醒那一句，测试失败）；原来的 `TestMotionSetting`、`TestDisplaySettingAndBattery` 改成经省电模式；设置的 `TestBatterySaverRows`；phone-paint 的 `the_battery_saver_colours_the_battery`。旧代码上都失败（没有这些设置和字段）。后来加的：`TestBatterySaverHoldsAutoUpdate`（服务器有新版本，省电模式开着时不检查、不下载，一小时后也不；关掉或接上电源后下一次例行检查就装好）、`TestBatterySaverPausesAutoInstall`（装到一半打开省电模式：停在检查点、暂停、设置里写原因，一分钟后再看还暂停着，关掉后下一次例行检查就从检查点接着装好）、`TestBatterySaverLetsTheUserInstall`（用户点的安装不停）、`TestBatterySaverHoldsThumbnailsAhead`（照片网格只做显示的 15 格，不做前方的 12 格；结束后做）、`TestBatterySaverHoldsTheStore`（商店不在前台时下架清单不跑、不叫醒手机，在前台时跑，接上电源后更新检查跑）。前两个和缩略图的那个在改之前的代码上失败；拿掉省电模式结束时的那一句（`saverChanged` 里让自动更新马上再看），前两个也失败（要等一小时、一分钟）。用户安装和商店的两个改之前就通过：商店的任务本来就等着，这里没改代码，只是钉住。自测见 §5。
+**测试**：Shell 的 `TestBatterySaverManual`（每一处跟着它；接着电源不起作用；充到 90% 自己关；用户的设置没被改；日志）、`TestBatterySaverTurnsOnByItself`（16% 不开、15% 开并提示；关掉后 14% 不再开，重读设置后 13% 也不开；充过电再开；7%、10.5% 设不进；从不；设成 30% 马上开）、`TestBatterySaverDefersJobs`（后台应用的任务和通讯录同步不跑、不叫醒手机，前台应用的任务和家长检查照跑，结束后跑掉；拿掉睡眠决定里的那一句，测试失败：截止时间早过了，手机说「马上有事」一直不睡）、`TestBatterySaverKeepalive`（10 分钟的心跳 20 分钟才单独醒，每小时 3 次，前台的照旧）、`TestBatterySaverLocation`（后台拿不到、原因是省电模式，没被允许「始终」的原因照旧，冻结的应用在结束时被叫醒、接着看；拿掉叫醒那一句，测试失败）；原来的 `TestMotionSetting`、`TestDisplaySettingAndBattery` 改成经省电模式；设置的 `TestBatterySaverRows`；phone-paint 的 `the_battery_saver_colours_the_battery`。旧代码上都失败（没有这些设置和字段）。后来加的：`TestBatterySaverHoldsAutoUpdate`（服务器有新版本，省电模式开着时不检查、不下载，一小时后也不；关掉或接上电源后下一次例行检查就装好）、`TestBatterySaverPausesAutoInstall`（装到一半打开省电模式：停在检查点、暂停、设置里写原因，一分钟后再看还暂停着，关掉后下一次例行检查就从检查点接着装好）、`TestBatterySaverLetsTheUserInstall`（用户点的安装不停）、`TestBatterySaverHoldsThumbnailsAhead`（照片网格只做显示的 15 格，不做前方的 12 格；结束后做）、`TestBatterySaverHoldsTheStore`（商店不在前台时下架清单不跑、不叫醒手机，在前台时跑，接上电源后更新检查跑）。前两个和缩略图的那个在改之前的代码上失败；拿掉省电模式结束时的那一句（`saverChanged` 里让自动更新马上再看），前两个也失败（要等一小时、一分钟）。用户安装和商店的两个改之前就通过：商店的任务本来就等着，这里没改代码，只是钉住。状态栏的标（2026-12-01）：`TestBatterySaverManual` 里接着电源时两种状态栏都还标着、充到 90% 自己关以后都不标；`TestBatterySaverMarkOnPhonePaint`（phone-paint 像这里构建的那样无头画，经帧和补丁：开着时状态栏的电池变成警示色、别处一个像素不变，拔着和接着电源都一样）；这两个在改之前的代码上失败（接着电源时没有标）。phone-paint 的 `the_gpu_composes_the_battery_saver_as_the_cpu_path`（6T 用的 GPU 合成：开着、关着、接着电源，合成出来的画面和 CPU 画的逐字节相同，开关只重画状态栏）改之前就通过：标不是在 GPU 上丢的，只是钉住。自测见 §5。
 
 **没做的**：
 

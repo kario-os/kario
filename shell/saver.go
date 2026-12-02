@@ -36,9 +36,11 @@ import (
 //     (keepalive.go);
 //   - apps out of the foreground get no location, and those kept running
 //     for it freeze (location.go);
-//   - the screen goes off after saverScreenOff at most (screen.go);
-//   - the status bar's battery takes the warning colour (FrameStatus.Saver,
-//     the text renderer's saverMark).
+//   - the screen goes off after saverScreenOff at most (screen.go).
+//
+// The status bar's battery takes the warning colour (FrameStatus.Saver,
+// the text renderer's saverMark) while it is on, on external power too,
+// as iOS's yellow battery on the charger: the mark follows the switch.
 //
 // The family checks and the parent's location requests (family.go) go on:
 // a child must not slip out of them by turning the saver on. Nor does
@@ -72,6 +74,10 @@ type saverState struct {
 
 // saverOn: the battery saver is in force.
 func (c *Core) saverOn() bool { return c.saver.on }
+
+// saverMarked: the status bar marks the battery saver: it is on, in force
+// or waiting while external power is in.
+func (c *Core) saverMarked() bool { return c.settings.BatterySaver }
 
 // checkSaver runs with the housekeeping, as the charger comes and goes and
 // as the settings change: it turns the saver on at the level set and off

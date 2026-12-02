@@ -233,7 +233,7 @@ func (c *Core) statusMarks(given int) string {
 	} else {
 		add(stays, c.telBars())
 	}
-	if c.saverOn() {
+	if c.saverMarked() {
 		add(stays, saverMark)
 	}
 	add(stays, c.batteryMark(!c.settings.HidePercent && given <= givePercent))

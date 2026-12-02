@@ -11777,7 +11777,7 @@ setting screen_off 0
 appstop com.phone.settings
 clock-reset
 
-== 省电模式：设置 › 电池里打开、关掉省电模式，那一行说它在做什么，接着电源时暂停；打开时屏幕 15 秒不按键就熄灭，关掉后照用户的设置；电量到 15% 时自己打开并提示，关掉后电量再低也不再自己打开，充过电以后才会
+== 省电模式：设置 › 电池里打开、关掉省电模式，那一行说它在做什么，接着电源时暂停；开着时状态栏标出它（🍃），接着电源时也标；打开时屏幕 15 秒不按键就熄灭，关掉后照用户的设置；电量到 15% 时自己打开并提示，关掉后电量再低也不再自己打开，充过电以后才会
 key f4
 power 40
 appstop com.phone.settings
@@ -11794,6 +11794,7 @@ wait 已开启：减少动画
 power 40 charging
 type r
 wait 已开启，接着电源时暂停
+wait 🍃
 power 40
 type r
 wait 已开启：减少动画
@@ -11830,6 +11831,7 @@ type r
 wait-re 省电模式 +开
 key enter
 wait-re 省电模式 +关
+gone 🍃
 power 40 charging
 power 40
 key f4
