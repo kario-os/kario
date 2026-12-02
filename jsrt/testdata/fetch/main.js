@@ -227,6 +227,7 @@ function websocket(plan, c) {
   log.push(`state ${ws.readyState} ${ws.binaryType}`);
   ws.onopen = () => {
     log.push(`open ${ws.protocol} ${ws.readyState}`);
+    if (plan.opened) show("opened");
     if (plan.busy) {
       const until = Date.now() + plan.busy;
       while (Date.now() < until);
@@ -243,7 +244,7 @@ function websocket(plan, c) {
       ws.close(1000, "enough");
     }
   });
-  ws.addEventListener("error", (e) => log.push(`error ${e.message}`));
+  ws.addEventListener("error", (e) => log.push(`error ${e.message}${typeof e.code === "string" ? " code=" + e.code : ""}`));
   ws.onclose = (e) => {
     log.push(`close ${e.code} ${e.reason} ${e.wasClean} ${ws.readyState}`);
     show(log.join(" | "));

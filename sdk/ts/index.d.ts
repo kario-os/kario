@@ -351,6 +351,13 @@ export interface CloseEvent extends WebSocketEvent {
 }
 export interface ErrorEvent extends WebSocketEvent {
   message: string;
+  /**
+   * fetch's code (FetchError) when the connection, still in its opening
+   * handshake, failed because the app has no network it may use now
+   * ("offline") or the phone moved to another network ("network_changed");
+   * the close that follows is 1006. An open WebSocket is not failed so.
+   */
+  code?: FetchErrorCode;
 }
 export interface WebSocketEvents {
   open: WebSocketEvent;

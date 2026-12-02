@@ -33,9 +33,11 @@ func TestNet(t *testing.T)     { testNet(t, jsrtEngine(t), true) }
 func TestNodeNet(t *testing.T) { testNet(t, nodeEngine(t), false) }
 
 // wsServer is a WebSocket server for the tests: RFC 6455 as far as they
-// need it, the query picking what it does.
+// need it, the query picking what it does; with later, "later" once the
+// test sends on it.
 type wsServer struct {
-	sent atomic.Int64
+	sent  atomic.Int64
+	later chan struct{}
 }
 
 func (ws *wsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -106,6 +108,11 @@ func (ws *wsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(9, []byte("hi"))
 	case q.Has("auth"):
 		send(1, []byte(r.Header.Get("Authorization")))
+	case q.Has("later"):
+		if flush(nil) == nil {
+			<-ws.later
+			send(1, []byte("later"))
+		}
 	case q.Has("flood"):
 		go func() {
 			chunk := make([]byte, 64<<10)

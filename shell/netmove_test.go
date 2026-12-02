@@ -2,7 +2,6 @@ package shell
 
 import (
 	"testing"
-	"time"
 
 	"github.com/kario-os/kario/ui"
 )
@@ -22,21 +21,8 @@ func TestNetMoveTellsApps(t *testing.T) {
 	}
 	c.wifi = w
 	s := &c.radios.netApps
-	// settle runs what the Shell's looks off the loop post, until none is
-	// out.
-	settle := func() {
-		for quiet := 0; quiet < 3; {
-			time.Sleep(10 * time.Millisecond)
-			if len(c.ev) == 0 {
-				quiet++
-				continue
-			}
-			quiet = 0
-			for len(c.ev) > 0 {
-				(<-c.ev)()
-			}
-		}
-	}
+	s.readRoutes = func() ([]string, error) { return nil, nil }
+	settle := func() { settleLooks(c) }
 	// look: the network may have changed; what each app heard.
 	look := func(moves int) (st, br []ui.NetState) {
 		t.Helper()

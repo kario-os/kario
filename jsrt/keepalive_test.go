@@ -447,6 +447,30 @@ func testKeepalive(t *testing.T, start engine) {
 		t.Errorf("left over: %d requests, %d connections", len(k.reqs), len(ks.peers))
 	}
 
+	// The network gone (22-developer-api.md §9.4): one made offline fails
+	// without asking the Shell; one whose call is out fails at a move, and
+	// its socket, when it comes, is closed and the Shell told to let go.
+	remote := "wss://example.com:" + strconv.Itoa(securePort) + "/"
+	k.send(netStateEvent(ui.NetState{Network: ui.NetNone, BackgroundData: true, Offline: true}))
+	k.act("open", map[string]any{"name": "l", "url": remote + "l", "every": 600})
+	k.until("l error offline (no network the app may use now)")
+	k.until("l close 1006 offline (no network the app may use now) false")
+	k.send(netStateEvent(ui.NetState{Network: ui.NetWifi, BackgroundData: true, Moved: true}))
+	k.act("open", map[string]any{"name": "m", "url": remote + "m", "every": 600})
+	reqM := k.req(ui.KeepaliveArgs{Host: "example.com", Port: securePort, EverySec: 600})
+	k.send(netStateEvent(ui.NetState{Network: ui.NetMobile, Metered: true, BackgroundData: true, Moved: true}))
+	k.until("m error the network changed before the connection opened")
+	k.until("m close 1006 the network changed before the connection opened false")
+	shellM := k.grant(reqM, secureAddr)
+	k.reply(k.req(release), "")
+	if k.holds(shellM) {
+		t.Error("the app holds the socket of the WebSocket the move failed")
+	}
+	k.letGo()
+	if len(k.reqs) != 0 || len(ks.peers) != 0 {
+		t.Errorf("left over: %d requests, %d connections", len(k.reqs), len(ks.peers))
+	}
+
 	// Without the keepalive permission it throws at once.
 	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"id": "com.example.test", "name": "Keepalive test", "version": "1.0", "runtime": "js", "main": "main.js", "permissions": ["net"]}`), 0o644); err != nil {
 		t.Fatal(err)

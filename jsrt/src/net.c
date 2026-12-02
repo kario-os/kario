@@ -40,10 +40,6 @@
 #define FETCH_CHUNK (64 << 10)
 #define FETCH_AHEAD (256 << 10)
 #define COOKIE_FILE "kario-cookies.txt"
-/* The codes of fetch's TypeError when the network is not there for the
- * request (ui.FetchError*). */
-#define FETCH_OFFLINE "offline"
-#define FETCH_CHANGED "network_changed"
 
 enum { BODY_UNDECIDED, BODY_WHOLE, BODY_STREAM };
 
@@ -280,6 +276,14 @@ static int url_host(const char *url, char *host, size_t size)
 }
 
 static int loopback_host(const char *host) { return !strcmp(host, "localhost") || loopback4(host) || !strcmp(host, "::1"); }
+
+int jsrt_net_loopback_url(const char *url)
+{
+	char host[256];
+	return url_host(url, host, sizeof host) && loopback_host(host);
+}
+
+int jsrt_net_offline(void) { return offline; }
 
 const char *jsrt_net_url_check(const char *url, int ws)
 {
@@ -1332,6 +1336,7 @@ void jsrt_net_state_event(jsrt *r, const char *value)
 		if (waiting && !q->local && JS_IsUndefined(q->reason))
 			fail(ctx, q, net_gone(ctx, offline ? FETCH_OFFLINE : FETCH_CHANGED));
 	}
+	jsrt_ws_net_gone(r, offline ? FETCH_OFFLINE : FETCH_CHANGED);
 }
 
 JSValue jsrt_fetch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -1432,8 +1437,7 @@ JSValue jsrt_fetch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst
 		req_free(ctx, q);
 		return settled(ctx, reason, 0);
 	}
-	char host[256];
-	q->local = url_host(q->url, host, sizeof host) && loopback_host(host);
+	q->local = jsrt_net_loopback_url(q->url);
 	if (offline && !q->local) {
 		req_free(ctx, q);
 		return settled(ctx, net_gone(ctx, FETCH_OFFLINE), 0);

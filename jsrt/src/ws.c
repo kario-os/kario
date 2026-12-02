@@ -9,7 +9,13 @@
  * A keepalive WebSocket (21-push.md §8.3) is the app's one connection
  * that the system watches while it is frozen: the runtime asks the Shell
  * (net.keepalive) to dial, one call at a time, and libcurl speaks TLS on
- * the socket that comes back in place of one of its own. */
+ * the socket that comes back in place of one of its own.
+ *
+ * As fetch's requests waiting for their response's headers, a connection
+ * off the loopback still in its opening handshake fails at once when the
+ * Shell's net.state says the app has no network or the phone moved
+ * (jsrt_ws_net_gone): an error event with fetch's code, then the close;
+ * an open one is left alone. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -46,6 +52,8 @@ typedef struct ws_msg ws_msg;
 struct ws_msg {
 	ws_msg *next;
 	int kind, code, clean;
+	/* An error's code when the network was not there (FETCH_*). */
+	const char *gone;
 	size_t len;
 	char data[];
 };
@@ -66,6 +74,8 @@ struct ws_conn {
 	size_t out_taken, buffered;
 	int closing; /* a close frame is queued */
 	int cancel, finished;
+	int opened;       /* the open is told */
+	const char *gone; /* a cancel for the network (FETCH_*) */
 	char *protocol;
 	/* The sockets libcurl opened, for a cancel to shut while it connects. */
 	curl_socket_t socks[4];
@@ -82,6 +92,7 @@ struct ws_conn {
 	struct curl_slist *keep_resolve;
 	/* The loop's own. */
 	int state, worker, alive;
+	int local; /* to the device's own loopback */
 	ws_conn *keep_next; /* net->keep_wait */
 	int keep_has;       /* it got its socket */
 	JSValue obj, url, listeners, signal, on_abort;
@@ -96,15 +107,20 @@ static void wake_worker(ws_conn *c)
 	(void)w;
 }
 
-/* cancel drops the connection: the worker wakes, and libcurl, if it is
- * still connecting, finds its sockets shut. */
+/* shut drops the connection (under net->mu; the worker then woken):
+ * libcurl, if it is still connecting, finds its sockets shut. */
+static void shut(ws_conn *c)
+{
+	c->cancel = 1;
+	for (int i = 0; i < c->nsocks; i++)
+		shutdown(c->socks[i], SHUT_RDWR);
+}
+
 static void cancel(ws_conn *c, const char *why)
 {
 	pthread_mutex_lock(&c->net->mu);
-	c->cancel = 1;
 	c->dropped = why;
-	for (int i = 0; i < c->nsocks; i++)
-		shutdown(c->socks[i], SHUT_RDWR);
+	shut(c);
 	pthread_mutex_unlock(&c->net->mu);
 	wake_worker(c);
 }
@@ -158,15 +174,16 @@ static int connect_progress(void *arg, curl_off_t dt, curl_off_t dn, curl_off_t 
 /* ---- the worker ---- */
 
 /* inbox gives the loop an event (under net->mu). */
-static void inbox(ws_conn *c, int kind, const void *data, size_t len, int code, int clean)
+static ws_msg *inbox(ws_conn *c, int kind, const void *data, size_t len, int code, int clean)
 {
 	ws_msg *m = malloc(sizeof *m + len + 1);
 	if (!m)
-		return;
+		return NULL;
 	m->next = NULL;
 	m->kind = kind;
 	m->code = code;
 	m->clean = clean;
+	m->gone = NULL;
 	m->len = len;
 	if (len)
 		memcpy(m->data, data, len);
@@ -183,6 +200,20 @@ static void inbox(ws_conn *c, int kind, const void *data, size_t len, int code, 
 		c->net->ws_done = c;
 	}
 	jsrt_net_wake(c->wake);
+	return m;
+}
+
+/* lost tells the end of a connection the network was not there for
+ * (code: FETCH_OFFLINE, FETCH_CHANGED): an error with the code, then the
+ * close (under net->mu). */
+static void lost(ws_conn *c, const char *code)
+{
+	const char *why = !strcmp(code, FETCH_OFFLINE) ? "offline (no network the app may use now)"
+						       : "the network changed before the connection opened";
+	ws_msg *m = inbox(c, IN_ERROR, why, strlen(why), 0, 0);
+	if (m)
+		m->gone = code;
+	inbox(c, IN_CLOSE, why, strlen(why), 1006, 0);
 }
 
 static void mask(uint8_t m[4])
@@ -428,13 +459,20 @@ static void *ws_worker(void *arg)
 	size_t first = 0;
 	if (!st.why)
 		st.why = handshake(c, h, s, &got, &first, deadline);
-	int aborted = st.why && !strcmp(st.why, "aborted");
 	if (!st.why) {
+		/* Cancelled as the handshake ended: no open before the close. */
 		pthread_mutex_lock(&net->mu);
-		inbox(c, IN_OPEN, c->protocol ? c->protocol : "", c->protocol ? strlen(c->protocol) : 0, 0, 0);
+		if (c->cancel)
+			st.why = "aborted";
+		else {
+			c->opened = 1;
+			inbox(c, IN_OPEN, c->protocol ? c->protocol : "", c->protocol ? strlen(c->protocol) : 0, 0, 0);
+		}
 		pthread_mutex_unlock(&net->mu);
-		take(c, &st, (const uint8_t *)got.s + first, got.len - first);
+		if (!st.why)
+			take(c, &st, (const uint8_t *)got.s + first, got.len - first);
 	}
+	int aborted = st.why && !strcmp(st.why, "aborted");
 	uint8_t wbuf[16384], rbuf[16384];
 	size_t wlen = 0, woff = 0;
 	int64_t closing_since = -1;
@@ -510,7 +548,9 @@ static void *ws_worker(void *arg)
 		c->keep_fd = -1;
 	}
 	/* A cancel shuts the socket: what failed after it is the cancel. */
-	if (aborted || c->cancel) {
+	if (c->gone) {
+		lost(c, c->gone);
+	} else if (aborted || c->cancel) {
 		const char *why = c->dropped ? c->dropped : "aborted";
 		inbox(c, IN_CLOSE, why, strlen(why), 1006, 0);
 	} else if (st.clean && !st.failed) {
@@ -834,6 +874,33 @@ static void drop(ws_conn *c)
 		cancel(c, "aborted");
 }
 
+/* gone ends c, which has not opened, as the network not there for it
+ * (code: FETCH_OFFLINE, FETCH_CHANGED): at once without a worker (a
+ * keepalive WebSocket still waiting for its socket, or one made offline),
+ * else once its worker finds its sockets shut. */
+static void gone(ws_conn *c, int worker, const char *code)
+{
+	pthread_mutex_lock(&c->net->mu);
+	int ends = !c->opened && !c->cancel && !c->finished;
+	if (ends && !worker) {
+		lost(c, code);
+		c->finished = 1;
+	} else if (ends) {
+		c->gone = code;
+		shut(c);
+	}
+	pthread_mutex_unlock(&c->net->mu);
+	if (ends && worker)
+		wake_worker(c);
+}
+
+void jsrt_ws_net_gone(jsrt *r, const char *code)
+{
+	for (ws_conn *c = r->net->ws_live; c; c = c->lnext)
+		if (c->state == WS_CONNECTING && !c->local && !JS_IsUndefined(c->obj))
+			gone(c, !unqueue(r->net, c), code);
+}
+
 void jsrt_ws_drain(jsrt *r, ws_conn *list)
 {
 	JSContext *ctx = r->ctx;
@@ -871,6 +938,8 @@ void jsrt_ws_drain(jsrt *r, ws_conn *list)
 				break;
 			case IN_ERROR:
 				JS_SetPropertyStr(ctx, ev, "message", JS_NewString(ctx, m->data));
+				if (m->gone)
+					JS_SetPropertyStr(ctx, ev, "code", JS_NewString(ctx, m->gone));
 				fire(ctx, c, "error", ev);
 				break;
 			case IN_CLOSE:
@@ -1014,6 +1083,7 @@ static JSValue ws_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValu
 	dstr_puts(&cu, "/");
 	c->connect_url = cu.s;
 	c->url = JS_NewString(ctx, url);
+	c->local = jsrt_net_loopback_url(url);
 	JS_FreeCString(ctx, url);
 	bad = NULL;
 	c->protocols = protocols_of(ctx, argc > 1 ? argv[1] : JS_UNDEFINED, &bad);
@@ -1078,7 +1148,9 @@ static JSValue ws_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValu
 		c->on_abort = JS_NewCFunctionData(ctx, on_abort, 0, 0, 1, (JSValueConst *)&id);
 		jsrt_signal_listen(ctx, c->signal, c->on_abort, 1);
 	}
-	if (c->keepalive) {
+	if (jsrt_net_offline() && !c->local) {
+		gone(c, 0, FETCH_OFFLINE);
+	} else if (c->keepalive) {
 		ws_conn **p = &net->keep_wait;
 		while (*p)
 			p = &(*p)->keep_next;

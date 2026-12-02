@@ -1768,7 +1768,9 @@ export interface KeepaliveRes {
  * it used of it, at home and abroad. Offline: the app has no network it
  * may use now (none, or mobile data while Blocked; none counts only where
  * the Shell's radios carry the apps' traffic, not on a developer machine
- * or the emulator), so its fetch fails at once. Moved, in a net.state
+ * or the emulator, and on a phone neither counts while a default route of
+ * the kernel's leaves the app a way out), so its fetch fails at once and
+ * its WebSocket still in its handshake. Moved, in a net.state
  * event alone: it comes because the phone moved to another network (or to
  * none) since the app was last told, which ends the connections it was
  * still making.

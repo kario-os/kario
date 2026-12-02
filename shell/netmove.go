@@ -27,13 +27,17 @@ type netTold struct {
 }
 
 // netAppsState is the network as the apps are told it: the last look's
-// network and link ("" before the first look), the moves since the Shell
-// started, what each app was told.
+// network and link ("" before the first look) and default routes, the
+// moves since the Shell started, what each app was told.
 type netAppsState struct {
-	order inOrder
-	link  string
-	moves int
-	told  map[string]netTold
+	order  inOrder
+	link   string
+	routes netRoutes
+	moves  int
+	told   map[string]netTold
+	// readRoutes, when set (tests), gives the links of the default routes
+	// instead of the kernel (kernelDefaultRoutes).
+	readRoutes func() ([]string, error)
 }
 
 // netLinkNow is the network the phone is on and its link, with a look at
@@ -53,28 +57,37 @@ func netLinkNow(wifi wifiRadio, st ui.RadioState) pushNetLink {
 }
 
 // netAppsCheck looks at the network where it may have changed and tells
-// the apps once the phone moved. On the loop; the look is off it.
+// the apps once the phone moved, or its default routes changed while it
+// is not on Wi-Fi. On the loop; the look is off it.
 func (c *Core) netAppsCheck() {
-	wifi, st := c.wifi, c.radioState()
+	wifi, st, routes := c.wifi, c.radioState(), c.routeLook()
 	c.radios.netApps.order.run(func() {
 		l := netLinkNow(wifi, st)
-		c.Post(func() { c.netAppsLink(l.Network + " " + l.Link) })
+		var r netRoutes
+		if routes != nil && l.Network != ui.NetWifi {
+			r = routes()
+		}
+		c.Post(func() { c.netAppsLink(l.Network+" "+l.Link, r) })
 	})
 }
 
-// netAppsLink takes a look's network and link: a move when the last look
-// found another.
-func (c *Core) netAppsLink(link string) {
+// netAppsLink takes a look's network and link, and default routes: a move
+// when the last look found another network or link; the apps told what
+// changed for them.
+func (c *Core) netAppsLink(link string, r netRoutes) {
 	s := &c.radios.netApps
-	if link == s.link {
+	if link == s.link && r == s.routes {
 		return
 	}
-	if s.link != "" {
+	if s.link != "" && link != s.link {
 		s.moves++
 		kind, _, _ := strings.Cut(link, " ")
 		c.log.Printf("net: the phone moved to %s; the apps are told", kind)
 	}
-	s.link = link
+	if r != s.routes {
+		c.log.Printf("net: default routes over mobile data %v, over another link %v", r.Mobile, r.Other)
+	}
+	s.link, s.routes = link, r
 	c.lookNetwork(func(n netNow) {
 		for _, a := range c.apps {
 			c.netTell(a, n, false)

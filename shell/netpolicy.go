@@ -125,19 +125,39 @@ func (c *Core) netPolicyCheck() {
 }
 
 // netStateOf is what net.state tells the app, with n the network the
-// phone is on. None is offline only where the radios carry the apps'
-// traffic: a developer machine's and the emulator's are simulated, and
-// their apps have the machine's network.
+// phone is on.
 func (c *Core) netStateOf(a *App, n netNow) ui.NetState {
 	id, s := a.M.ID, c.settings
 	st := ui.NetState{Network: firstNonEmpty(n.Kind, ui.NetNone), Metered: n.Metered, BackgroundData: !s.bgRestricted(id),
 		DataSaver: s.DataSaver, Blocked: c.mobileBlock(a), Limit: s.AppDataLimit[id]}
-	st.Offline = st.Network == ui.NetMobile && st.Blocked != "" || st.Network == ui.NetNone && !c.simulatedPhone()
+	st.Offline = c.netOffline(st.Network, st.Blocked != "", n.Routes)
 	if st.Limit > 0 {
 		cyc := c.cycle()
 		st.Used = appUsed(c.dataLedger().lines(cyc.start, cyc.end)[id])
 	}
 	return st
+}
+
+// netOffline: the app has no network it may use, on network with its
+// mobile data blocked or not, the kernel's default routes r. Where the
+// radios are simulated (a developer machine, the emulator) their apps
+// have the machine's network: offline only on mobile data while blocked.
+// On a phone a default route over a link other than the modem's (USB
+// networking, an adapter, a VPN; Wi-Fi the radio has not reported) keeps
+// every app online; one over the modem's keeps those whose mobile data is
+// not blocked online, telephonyd saying connected or not.
+func (c *Core) netOffline(network string, blocked bool, r netRoutes) bool {
+	switch {
+	case network == ui.NetWifi:
+		return false
+	case c.simulatedPhone():
+		return network == ui.NetMobile && blocked
+	case r.Other:
+		return false
+	case network == ui.NetMobile:
+		return blocked
+	}
+	return blocked || !r.Mobile
 }
 
 // appUsed is what an app's own limit counts: mobile data at home and

@@ -545,7 +545,8 @@ type pushNetState struct {
 // gateway connection to the new one at once. Where the network may have
 // changed: Wi-Fi joined, left or turned off (netMoved), mobile data's link
 // up, down or at another address (mobileLink), a burst of the kernel's
-// route events (netwatch.go). The apps hear of a move too (netmove.go).
+// route events (netwatch.go). The apps hear of a move too, and of the
+// default routes changing whether they are offline (netmove.go).
 // On the loop; the look at Wi-Fi is off it.
 func (c *Core) pushNetCheck(again bool) {
 	c.netAppsCheck()

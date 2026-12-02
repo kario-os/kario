@@ -15,6 +15,10 @@
 #define FETCH_CA_ENV "KARIO_JSRT_CA_FILE"
 #define FETCH_MAX_URL 8192
 #define FETCH_MAX_HEADERS 64
+/* The codes of fetch's TypeError, and of a WebSocket's error event, when
+ * the network is not there for the request (ui.FetchError*). */
+#define FETCH_OFFLINE "offline"
+#define FETCH_CHANGED "network_changed"
 
 typedef struct fetch_req fetch_req;
 typedef struct ws_conn ws_conn;
@@ -60,9 +64,19 @@ void jsrt_net_curl(CURL *c);
 void jsrt_net_wake(int fd);
 /* jsrt_net_keepalive: the manifest asks for "keepalive" too. */
 int jsrt_net_keepalive(void);
+/* jsrt_net_loopback_url: url is to the device's own loopback, which needs
+ * no network. */
+int jsrt_net_loopback_url(const char *url);
+/* jsrt_net_offline: the Shell's last net.state says the app has no
+ * network (jsrt_net_state_event). */
+int jsrt_net_offline(void);
 
 /* ws.c: the WebSocket events that came, for the loop. */
 void jsrt_ws_drain(jsrt *r, ws_conn *list);
+/* jsrt_ws_net_gone: the Shell's net.state says offline or moved (code:
+ * FETCH_OFFLINE, FETCH_CHANGED); the WebSockets off the loopback still in
+ * their opening handshake fail at once. */
+void jsrt_ws_net_gone(jsrt *r, const char *code);
 /* The teardown (jsrt_net_stop): jsrt_ws_stop drops every open connection,
  * jsrt_ws_busy says whether a worker still has one, and jsrt_ws_release
  * lets go of those whose worker finished, which their objects' finalizers

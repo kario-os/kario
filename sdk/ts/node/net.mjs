@@ -43,8 +43,8 @@ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const KEEPALIVE_MIN_S = 60;
 const KEEPALIVE_MAX_S = 3600;
 
-// The codes of fetch's TypeError when the network is not there for the
-// request (ui.FetchError*).
+// The codes of fetch's TypeError, and of a WebSocket's error event, when
+// the network is not there for the request (ui.FetchError*).
 const FETCH_OFFLINE = "offline";
 const FETCH_CHANGED = "network_changed";
 
@@ -463,15 +463,18 @@ export function createNet(io, env, own) {
   // A response nobody holds any more stops what it was fetching.
   const dropped = new FinalizationRegistry((stop) => stop());
   // The Shell's last net.state says the app has no network; what fails
-  // each request off the loopback still waiting for its response's headers.
+  // each request off the loopback still waiting for its response's
+  // headers, and each WebSocket off it still in its opening handshake.
   let offline = false;
   const waiting = new Set();
+  const wsWaiting = new Set();
 
   // netState takes the Shell's net.state event, as kario-jsrt's
   // jsrt_net_state_event: while its offline holds, a request off the
   // loopback fails at once; offline or moved fails at once those still
   // waiting for their response's headers, whose socket is on the network
-  // they went out on. A body coming in goes on.
+  // they went out on, and the WebSockets not yet open. A body coming in,
+  // an open WebSocket, goes on.
   function netState(value) {
     let st;
     try {
@@ -482,7 +485,7 @@ export function createNet(io, env, own) {
     if (st === null || typeof st !== "object") return;
     offline = !!st.offline;
     if (!offline && !st.moved) return;
-    for (const gone of [...waiting]) gone(offline ? FETCH_OFFLINE : FETCH_CHANGED);
+    for (const gone of [...waiting, ...wsWaiting]) gone(offline ? FETCH_OFFLINE : FETCH_CHANGED);
   }
 
   async function fetch(url, init) {
@@ -885,6 +888,9 @@ export function createNet(io, env, own) {
     #keepPort;
     #secure = false;
     #attach;
+    // The network was not there for it (FETCH_*), and what tells it so.
+    #gone;
+    #netGone = (code) => this.#lost(code);
     onopen = null;
     onmessage = null;
     onerror = null;
@@ -931,7 +937,14 @@ export function createNet(io, env, own) {
         this.#onAbort = () => this.#drop();
         this.#signal.addEventListener("abort", this.#onAbort);
       }
-      this.#connect(offered, headers);
+      if (loopbackHost(hostOf(url))) {
+        this.#connect(offered, headers);
+      } else if (offline) {
+        this.#lost(FETCH_OFFLINE);
+      } else {
+        wsWaiting.add(this.#netGone);
+        this.#connect(offered, headers);
+      }
     }
 
     #fire(type, extra) {
@@ -958,12 +971,18 @@ export function createNet(io, env, own) {
     #end(code, reason, clean, error) {
       if (this.#ended) return;
       this.#ended = true;
+      wsWaiting.delete(this.#netGone);
       clearTimeout(this.#closing);
       this.#signal?.removeEventListener("abort", this.#onAbort);
       this.#sock?.destroy();
       wsOpen--;
       if (this.#keepalive) WebSocket.#closed(this);
-      if (error) this.#fire("error", { message: error });
+      if (this.#gone) {
+        code = 1006;
+        clean = false;
+        reason = error = this.#gone === FETCH_OFFLINE ? "offline (no network the app may use now)" : "the network changed before the connection opened";
+      }
+      if (error) this.#fire("error", this.#gone ? { message: error, code: this.#gone } : { message: error });
       this.#state = 3;
       this.#fire("close", { code, reason, wasClean: clean });
     }
@@ -975,6 +994,17 @@ export function createNet(io, env, own) {
       this.#state = 2;
       WebSocket.#unqueue(this);
       setImmediate(() => this.#end(1006, "aborted", false));
+    }
+
+    // lost ends the connection, not yet open, as the network not there for
+    // it (code: FETCH_OFFLINE, FETCH_CHANGED): an error with the code, then
+    // the close, whichever way its socket ends meanwhile.
+    #lost(code) {
+      if (this.#state !== 0 || this.#gone) return;
+      this.#gone = code;
+      WebSocket.#unqueue(this);
+      this.#sock?.destroy();
+      setImmediate(() => this.#end());
     }
 
     #connect(offered, headers) {
@@ -1096,6 +1126,7 @@ export function createNet(io, env, own) {
           return;
         }
         this.#state = 1;
+        wsWaiting.delete(this.#netGone);
         feed = reader();
         this.#fire("open", {});
         const restBytes = head.subarray(end + 4);

@@ -50,6 +50,9 @@ type netNow struct {
 	// Choice: the user's for the Wi-Fi network; Hint: what detection
 	// found ("" nothing).
 	Choice, Hint string
+	// Routes: the kernel's default routes, looked at off Wi-Fi on a phone
+	// whose radios carry the traffic (netroute.go).
+	Routes netRoutes
 }
 
 type meterState struct {
@@ -147,7 +150,7 @@ func (c *Core) meterHint(l wifiLink) string {
 // lookNetwork tells then what network the phone is on, looking off the
 // loop; jobs read the last look.
 func (c *Core) lookNetwork(then func(netNow)) {
-	wifi, choices := c.wifi, c.meteredChoices()
+	wifi, choices, routes := c.wifi, c.meteredChoices(), c.routeLook()
 	mobile := c.radioState().Data == "connected" && !c.settings.Airplane
 	go func() {
 		n := netNow{Kind: netNone}
@@ -161,6 +164,9 @@ func (c *Core) lookNetwork(then func(netNow)) {
 			n.Metered = metered.Decide(n.Choice, n.Hint)
 		case mobile:
 			n = netNow{Kind: netMobile, Metered: true}
+		}
+		if routes != nil && n.Kind != netWifi {
+			n.Routes = routes()
 		}
 		c.Post(func() {
 			c.radios.meter.now, c.radios.meter.at = n, c.now()
