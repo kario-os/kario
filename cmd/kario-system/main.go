@@ -1,6 +1,6 @@
 // kario-system is the system services in one program (R45, like k3s or
 // busybox): the Shell, the services, the sandbox launcher, the USB sharing
-// helper, phone-cts-verify, phone-dev, the boot's phone-clock and phone-lastboot, charger mode's phone-charger, the power log's phone-powerlog and the line's phone-factory-test (the table below) share one copy of the Go
+// helper, phone-cts-verify, phone-dev, the boot's phone-clock and phone-lastboot, charger mode's phone-charger, the power log's phone-powerlog, the line's phone-factory-test and the A/B firmware's phone-abcopy (the table below) share one copy of the Go
 // runtime and of the packages they all link, so the image carries one
 // program instead of one per service and an update ships it once. The image links each service's name to
 // it (bin/phone-shell → kario-system); it runs the one it is called by, or
@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/kario-os/kario/programs/abcopycmd"
 	"github.com/kario-os/kario/programs/audiod"
 	"github.com/kario-os/kario/programs/chargercmd"
 	"github.com/kario-os/kario/programs/clockcmd"
@@ -52,6 +53,7 @@ var programs = map[string]func(){
 	"phone-lastboot":   lastbootcmd.Main,
 	"phone-charger":    chargercmd.Main,
 	"phone-powerlog":   powerlogcmd.Main,
+	"phone-abcopy":     abcopycmd.Main,
 
 	// The line's hardware test; the station runs a build of its own (cmd/phone-factory-test).
 	"phone-factory-test": factorytest.Main,

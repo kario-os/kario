@@ -22,7 +22,7 @@ install -m 0644 "$here/shell/soak.script" "$prefix/share/phone/soak.script"
 # service's name; it must sit in bin/ (the services find the prefix from
 # where it is). The simulated cloud servers stay programs of their own.
 install -m 0755 "$src/kario-system" "$prefix/bin/kario-system"
-for b in phone-shell phone-mediad phone-keystored phone-audiod phone-imed phone-pushd phone-nfcd phone-smsd phone-displayd phone-cts-verify phone-dev phone-clock phone-lastboot phone-charger phone-powerlog phone-factory-test; do
+for b in phone-shell phone-mediad phone-keystored phone-audiod phone-imed phone-pushd phone-nfcd phone-smsd phone-displayd phone-cts-verify phone-dev phone-clock phone-lastboot phone-charger phone-powerlog phone-factory-test phone-abcopy; do
 	ln -sf kario-system "$prefix/bin/$b"
 done
 ln -sf ../../../bin/kario-system "$prefix/lib/phone/bin/phone-sandbox"

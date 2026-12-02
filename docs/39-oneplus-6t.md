@@ -56,10 +56,11 @@ Nura 和社区的说法是先升到 6T 的最后一版 OxygenOS（11.1.2.2）：
 
 ### 3.2 两个槽的固件一致
 
-6T 是 A/B 双槽，另一个槽里可能是旧固件。Kario 的启动镜像写两个槽（§6），bootloader 退回另一个槽时用的就是那一槽的调制解调器等固件，所以两个槽要一样。两种做法：
+6T 是 A/B 双槽，另一个槽里可能是旧固件。Kario 的启动镜像写两个槽（§6），bootloader 退回另一个槽时用的就是那一槽的调制解调器等固件，所以两个槽要一样。三种做法：
 
 - 用“本地升级”把同一个 11.1.2.2 完整包装两次（每次装进不在用的那个槽）。
 - 或者照 LineageOS 的 fajita 安装说明，在它的 recovery 里 `adb sideload` 它的 copy-partitions 包，把 a 槽的分区拷到 b 槽。
+- 或者在 Kario 里（2026-12-01 起的镜像）：`phone-abcopy` 把在跑的槽的固件拷到另一个槽（§15.7，[43](43-phone-partitions.md) §3.7，**未上真机**）。Kario 第一次起另一个槽（15.3）以前要做。
 
 ### 3.3 解锁 bootloader
 
@@ -928,7 +929,7 @@ lockdown 和模块（整机；chroot 里的内核是 Nura 的，那边不跑）�
 
 userdata 布局里没有 Kario 的 A/B 系统槽、dm-verity 和 RAUC（§11）：增量包、断点续装、后台自动更新都验不了（§14.16）。能看的是 Android 的两个启动槽。A/B 布局的检查（分区大小、回 OxygenOS、刷入、开机、系统更新和退回）在 §15。
 
-- 跑：第一次开机以后 `phone-abslot status`；重启进 fastboot，`fastboot getvar current-slot`，`fastboot getvar all` 里两个槽的 `slot-successful`、`slot-retry-count`、`slot-unbootable`；设置 › 系统更新写着什么。可选，只在 `boot_a`、`boot_b` 都是 Kario（`flash` 写了两个槽）、两个槽的固件一致（§3.2）时：`fastboot --set-active=b`，开机后 `phone-abslot status` 里 b 槽是 `successful`。
+- 跑：第一次开机以后 `phone-abslot status`；重启进 fastboot，`fastboot getvar current-slot`，`fastboot getvar all` 里两个槽的 `slot-successful`、`slot-retry-count`、`slot-unbootable`；设置 › 系统更新写着什么。可选，只在 `boot_a`、`boot_b` 都是 Kario（`flash` 写了两个槽）、两个槽的固件一致（§3.2、§15.7）时：`fastboot --set-active=b`，开机后 `phone-abslot status` 里 b 槽是 `successful`。
 - 应该：这次启动的槽 `successful`，bootloader 报的和 `phone-abslot` 写的一样；设置说这台手机装不了系统更新（`system.update` 的 `supported` 是 false）。
 - 记到：本文 §1 表「A/B 槽」一行、§8 表「槽」一行；[41](41-design-gaps.md) §3。
 - 不要：`fastboot --set-active` 到一个不是 Kario 的槽；手工改 GPT 的属性。
@@ -2320,7 +2321,7 @@ yocto/fajita-flash.sh --stock ~/kario-images/stock-11.1.2.2 restore
 
 ### 15.3 刷入和第一次开机
 
-1. 先让一个槽有起得来的系统：§6 刷 userdata 布局的 Kario、开一次机（它把自己的槽标成功），或者 15.2 的 OxygenOS。镜像用带 `KASEXTRA=yocto/kas/ab-debug.yml` 构建的（bring-up 的 USB 控制台、屏幕上的开机日志，§4）。`yocto/fajita-flash.sh --layout ab -d <镜像目录> flash`：先打出两个槽的状态和用哪个槽（`slot b gets this build; slot a, marked successful, stays as it is (boot_a dtbo_a system_a), and userdata with it`），每个要写的分区多大、镜像多大，再写那一个槽的 `boot`、`system`，擦它的 `dtbo`，设它活动，再打一次槽的状态，最后重启。另一个槽和 userdata 都不碰：OxygenOS 在空的 userdata 上起不来（§9），userdata 布局的 Kario 的根就在上面。下面照写的是 b、留着的是 a 写，反过来时 a、b 对调。
+1. 先让一个槽有起得来的系统：§6 刷 userdata 布局的 Kario、开一次机（它把自己的槽标成功），或者 15.2 的 OxygenOS。再把另一个槽的固件弄成和这个槽一样（15.7，在 userdata 布局的 Kario 里做）：A/B 刷入写的是另一个槽，起它时用的是它自己的固件。镜像用带 `KASEXTRA=yocto/kas/ab-debug.yml` 构建的（bring-up 的 USB 控制台、屏幕上的开机日志，§4）。`yocto/fajita-flash.sh --layout ab -d <镜像目录> flash`：先打出两个槽的状态和用哪个槽（`slot b gets this build; slot a, marked successful, stays as it is (boot_a dtbo_a system_a), and userdata with it`），每个要写的分区多大、镜像多大，再写那一个槽的 `boot`、`system`，擦它的 `dtbo`，设它活动，再打一次槽的状态，最后重启。另一个槽和 userdata 都不碰：OxygenOS 在空的 userdata 上起不来（§9），userdata 布局的 Kario 的根就在上面。下面照写的是 b、留着的是 a 写，反过来时 a、b 对调。
 2. 第一次开机，经 USB 控制台（§7）看：`dmesg | grep phone-initramfs` 有 `slot b (…, verified)`；userdata 上已经有 ext4（OxygenOS 的 `/data`、userdata 布局的根）时没有 `making it anew`，挂上的就是它；`findmnt /` 是 `/dev/mapper/root_b`、只读，`findmnt /var/lib` 是 userdata、读写；`cat /var/lib/slots/boot` 有 `booted=b`（标好以前 `good=a`：a 是标过成功的那个，Shell 这时不装更新）；`grep -o 'androidboot.slot_suffix=[^ ]*' /proc/cmdline`（[43](43-phone-partitions.md) §3.3 说没有）；`journalctl -b -u phone-ota-good`：健康检查过了、`rauc status mark-good`；之后 `phone-abslot status` 里 b 是 `successful`；`journalctl -b -u phone-qcom-abslot` 说它没起（`phone.layout=ab`）。
 3. `rauc status`：根槽是 `system_a`、`system_b`，各带一个启动槽，正在运行的是 b、好的；a 里还是原来的系统，RAUC 不读它，它是 good 还是 bad 看它标没标过成功，第一次更新写的就是它（[43](43-phone-partitions.md) §3.5）。
 4. 重启进 fastboot，`yocto/fajita-flash.sh slots`，和 15.1 第 3 步比：b 是 `successful yes`；刷完到标成功之间 `retry-count` 有没有从 7 往下数（ABL 怎么数是照源码读的，[43](43-phone-partitions.md) §3.3）。
@@ -2377,6 +2378,47 @@ A/B 布局刷好、15.3 都对了以后做（userdata 布局没有救援模式�
 3. 弄坏一次（只在不要的数据上做）：在电脑上用 `fastboot boot` 起诊断镜像（§16.1），`debugfs -w /dev/sda17` 照 `yocto/qemu-userdata.sh` 删掉一个测试文件的目录项、标上 `feature needs_recovery`，热重启进 Kario：日志里有 `more than a preen can fix: repairing` 和 `checked and repaired`，通知中心里有「设置 · 有些文件修复过了」，`/lost+found` 里有那个文件；再强制关机一次，开机不再修、不再通知。
 
 记到：[43](43-phone-partitions.md) §8.7。
+
+### 15.7 另一个槽的固件和在跑的一样（[43](43-phone-partitions.md) §3.7，**未上真机**）
+
+Kario 第一次起另一个槽（15.3 的 A/B 刷入写的那个槽）以前做一次：起那个槽时 ABL 用的是它的整条引导链和固件（§3.2）。只在稳定的手机上做：userdata 布局的 Kario 用了至少一天，基带、Wi-Fi 都好（像报告 016 那样）；刚刷过、刚换过槽、有更新在等的都不行。先做好 §3.5 的备份（`fajita-flash.sh` 每次刷机都核对它），**没有备份不要做这一节**。镜像：这棵树 2026-12-01 起构建的 userdata 布局的测试镜像（带 USB 控制台；`ls -l /usr/bin/phone-abcopy` 有它）。电量 50% 以上，插着充电器。下面照在跑的是 a、另一个是 b 写；反过来时 a、b 对调。
+
+1. 留哪个槽的固件：在 fastboot 里 `yocto/fajita-flash.sh slots`：`current-slot` 要是手机一直在用、`successful yes` 的那个槽（报告 016 里是 a），它的固件拷到另一个槽。不是的话先别做，把输出交给机主。然后开机进 Kario。
+2. 演练（什么也不写），在 USB 控制台里：
+
+```
+mkdir -p /var/lib/kario-test
+phone-abslot status > /var/lib/kario-test/abcopy-slots.txt
+phone-abcopy > /var/lib/kario-test/abcopy-dry.txt; echo "exit $?"
+```
+
+   应该：`exit 0`；第一行 `phone-abcopy: slot a runs; its firmware goes to slot b`；下面 27 行，每行一对（[43](43-phone-partitions.md) §3.7 的名单），最后一列是 `differs` 或 `the same`，设备是 `sd…` 到 `sd…`（`xbl` 是 `sdb1 to sdc1`）；有一行 `not copied, each slot's system writes them: boot dtbo system vbmeta vendor`，没有 `never copied` 一行；最后一行 `a dry run, nothing written: N of 27 differ (…)`。
+   - `0 of 27 differ`：两个槽的固件已经一样，这一节到此为止，记下来就行。
+   - `--write would refuse now: …` 或者 `exit 1`：照它说的做。`is not marked successful`：userdata 布局开机时由 `phone-qcom-abslot` 标成功，看 `journalctl -b -u phone-qcom-abslot`；`boots next, not slot a`：先重启。别的（不是 27 对、名单里有没见过的名字、一对大小不一样）：不要往下做，把输出交给机主。
+3. 先存一份另一个槽要被盖掉的固件（只存不一样的；几百 MB，userdata 上放得下）：
+
+```
+mkdir -p /var/lib/kario-test/fw-b
+phone-abcopy | while read n size unit from x to state; do [ "$state" = differs ] && dd if=/dev/$to of=/var/lib/kario-test/fw-b/${n}_b.img bs=1M; done
+(cd /var/lib/kario-test/fw-b && sha256sum *.img > SHA256SUMS && ls -l)
+```
+
+   文件数和第 2 步 `differ` 的数一样。照 §14.1 把 `fw-b/` 整个取回电脑，和 §3.5 的备份放在一起（手机上的这份第 5 步以后可以删）。
+4. 写：插着充电器，不要动手机：
+
+```
+phone-abcopy --write | tee /var/lib/kario-test/abcopy-write.txt; echo "exit $?"
+```
+
+   应该：每个不一样的一对一行 `copied <名字>_a to <名字>_b (…), read back the same`，最后一行 `slot b's firmware is slot a's: N copied, M the same already`，`exit 0`；几百 MB 一两分钟，记下用了多久。
+   - `refused, nothing written: …`：什么也没写。`read-only` 或 `device or resource busy`：把整段输出交给机主，不要再试；别的照它说的做。
+   - `stopped: …`：它说拷了哪几对、哪一对写了一半。手机照样从 a 起（a 没被写，下次启动的还是 a）。原因去掉以后再跑一次 `phone-abcopy --write`，直到最后一行是 `slot b's firmware is slot a's`；在这以前**不要**起 b 槽（不要 `fastboot --set-active=b`，不要做 15.3）。
+5. 查：`phone-abcopy > /var/lib/kario-test/abcopy-after.txt` 里是 `0 of 27 differ`。重启：还是从 a 起，和以前一样（基带、Wi-Fi、通话，§8）；在 fastboot 里 `yocto/fajita-flash.sh slots` 和第 1 步一样（`current-slot: a`，a `successful yes`）。b 槽里要是还有 OxygenOS，它以后也用 a 的固件（两个槽装的是同一个 11.1.2.2 包时本来就该这样，§3.2）。
+6. 这以后才做 15.3：A/B 刷入写 b，b 起来时用的是和 a 一样的固件。
+
+记到：§3.2（这一种做法上手机试过了）、§16；[43](43-phone-partitions.md) §3.7、§9 的「**未上真机**」。交回 `abcopy-slots.txt`、`abcopy-dry.txt`、`abcopy-write.txt`、`abcopy-after.txt` 和 `fw-b/SHA256SUMS`；固件文件本身留在电脑上。
+
+不要做（除了 §14.1 的）：在不稳定的手机上、没有备份时做；在不是手机一直在用的那个槽上跑 `--write`；自己把 `fw-b/` 写回去（要写回时问机主）；`dd` 写别的分区。
 
 ## 16. 真机实测记录（2026-11-22 到 11-30）
 

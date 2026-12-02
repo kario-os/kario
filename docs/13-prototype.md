@@ -19,7 +19,7 @@
   - `phone-smsd`：短信和彩信的存储、会话（含群聊）、来电和短信共用的拦截名单、送达状态、验证码、闪信和紧急警报记录；收到的短信由 telephonyd 留着，smsd 存好确认后才放手；彩信经彩信接入点从彩信中心收发（MVP，[32](32-messaging.md)）。
   - `phone-chatsrv`：模拟的鸿雁服务器，代表应用厂商的云端。鸿雁的消息和来电由它经推送送达，鸿雁本身不常驻。
   - `phone-storesrv`：模拟的商店后台，用的是商店后台的开源核心 `appstore`：开发者注册、自动审核、签名目录、下载、崩溃报告、举报（[07](07-ecosystem-and-store.md) §4.1）；开发者工具 `phone-pkg`。
-  - 另有 `phone-nfcd`（NFC，[30](30-nfc.md)）、`phone-usbshared`（连电脑的文件共享，[27](27-usb-typec.md) §3.2）、`phone-clock`（实时时钟，[28](28-battery.md) §6）、`phone-charger`（关机充电）、`phone-powerlog`（耗电记录）、`phone-dev`（开发者模式）、`phone-factory-test`（工厂模式的硬件测试，[39](39-oneplus-6t.md) §14.24）；相机的 `phone-camerad` 是 C++（libcamera），不在下面这个程序里。
+  - 另有 `phone-nfcd`（NFC，[30](30-nfc.md)）、`phone-usbshared`（连电脑的文件共享，[27](27-usb-typec.md) §3.2）、`phone-clock`（实时时钟，[28](28-battery.md) §6）、`phone-charger`（关机充电）、`phone-powerlog`（耗电记录）、`phone-dev`（开发者模式）、`phone-factory-test`（工厂模式的硬件测试，[39](39-oneplus-6t.md) §14.24）、`phone-abcopy`（把另一个 A/B 槽的固件弄成和在跑的一样，手动跑，[43](43-phone-partitions.md) §3.7）；相机的 `phone-camerad` 是 C++（libcamera），不在下面这个程序里。
   - 系统服务在镜像里是一个程序 `kario-system`，各服务的名字是指向它的链接（[25](25-system-update.md) §3）。
 - **phone-telephonyd**（C++23）：通话、短信收发和小区广播、网络状态；模拟基带后端（[04](04-ui-language-telephonyd.md)）。
 - **二十一个应用**：电话（智能拨号、通话记录、通话界面）、短信、通讯录、闹钟（系统按时响铃）、计算器、日历（TypeScript 的系统应用：月历、农历和节气、重复日程、系统的定时通知做提醒、导入导出 `.ics`，[19](19-core-apps.md) §1）、音乐（后台播放）、相机（系统取景框）、图片（系统相册）、天气（后台刷新、待机小组件）、浏览器（网页视图）、应用商店（目录、增量更新、充电时自动更新）、鸿雁（类微信示例，含视频通话）、飞钱（类支付宝示例，含付款码、扫码付款、转账）、卡包（系统应用，管 NFC 卡，[30](30-nfc.md)）、设置（系统应用，管权限、Wi-Fi、蓝牙、沙箱自检）、小程序（JS 小程序宿主，内置 3 个小程序）、贪吃蛇（画布应用示例）、Python 示例（不用 SDK 直连协议）、C++ 示例（C 接口）、TypeScript 示例（kario build 编译，kario-jsrt 运行，[29](29-app-development.md)）。

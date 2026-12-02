@@ -1,11 +1,11 @@
 # 手机的分区：Kario 写哪些、读哪些、绝不碰哪些
 
 > Android 手机上有几十个分区。这里按作用把它们分类，定下 Kario 在每一类上做什么，再说一加 6T 上的两种布局（现在的 userdata 布局和新的 A/B 布局）、板子文件里的分区表、刷机脚本的保护，以及别的手机怎么接上。
-> 状态：设计已定；能在电脑上查的部分已实现：板子文件的分区表和它的检查（`tools/sku.py`）、刷机脚本按分区表刷两种布局（写之前量大小、绝不写本机独有和固件的分区、演练列出要写的）、`phone-abslot` 和 RAUC 的后端 `rauc-abl`、initramfs 按槽挂根，单元测试和对着模拟手机的测试 ✓。A/B 布局的 initramfs 在 QEMU 上打开槽、槽验不过时重启，试机镜像（`phone.debug=hold`）停住、控制台和 USB 串口上的 shell 回话 ✓（`make yocto-userdata-test`，2026-12-01，§3.3）。A/B 布局的镜像 2026-11-24 第一次构建（构建机的 bt-work），2026-11-27 又构建了几次（[39](39-oneplus-6t.md) §11），2026-11-29 的试用镜像也有一份（`trial-ab`，`gaps/out/011-trial/`），都没开过机，全部**未上真机**；上手机前要查的在 [39](39-oneplus-6t.md) §15，它的第一步（先回 OxygenOS）2026-11-29 没成，`restore` 之后改了（§9，[39](39-oneplus-6t.md) §16.18）。userdata 布局照旧是默认；2026-11-24 起它的启动镜像也带 phone-initramfs，按分区名挂 userdata（[39](39-oneplus-6t.md) §1 为什么），QEMU 上 ✓（`make yocto-userdata-test`），同一天 6T 上 ✓（`d4856a3` 经 phone-initramfs 挂上 userdata，[39](39-oneplus-6t.md) §16.9；之后每一回整机都这样起来）。Android 的新分区机制（AVB、动态分区、Virtual A/B、dlkm 分区）Kario 要哪些，决定在 §7；动态分区（`super`）的构建、initramfs 和 RAUC 这一边 2026-11-29 做了，电脑上的测试 ✓，QEMU 上两个槽从 `super` 起来 ✓（`make yocto-super-test`），**未上真机**（§7.2）；AVB 的 vbmeta（构建、initramfs 在 QEMU 的磁盘上验它、防回滚）2026-11-29 做了，宿主机测试 ✓，QEMU 上 ✓（`make yocto-ota-test` 的 vbmeta 几段，§7.1）；这两个 QEMU 测试都是 2026-11-29 夜间整套里跑的，那次发布的 main 是 `10b018a`；锁上的 bootloader、Virtual A/B 和 dlkm 分区**未实现**。自己的产品板从按下电源键到出产线（引导链、救援模式、分区表、产线写什么、用谁的工具）在 §8，是设计，**未实现**。
+> 状态：设计已定；能在电脑上查的部分已实现：板子文件的分区表和它的检查（`tools/sku.py`）、刷机脚本按分区表刷两种布局（写之前量大小、绝不写本机独有和固件的分区、演练列出要写的）、`phone-abslot` 和 RAUC 的后端 `rauc-abl`、initramfs 按槽挂根，单元测试和对着模拟手机的测试 ✓。A/B 布局的 initramfs 在 QEMU 上打开槽、槽验不过时重启，试机镜像（`phone.debug=hold`）停住、控制台和 USB 串口上的 shell 回话 ✓（`make yocto-userdata-test`，2026-12-01，§3.3）。A/B 布局的镜像 2026-11-24 第一次构建（构建机的 bt-work），2026-11-27 又构建了几次（[39](39-oneplus-6t.md) §11），2026-11-29 的试用镜像也有一份（`trial-ab`，`gaps/out/011-trial/`），都没开过机，全部**未上真机**；上手机前要查的在 [39](39-oneplus-6t.md) §15，它的第一步（先回 OxygenOS）2026-11-29 没成，`restore` 之后改了（§9，[39](39-oneplus-6t.md) §16.18）。userdata 布局照旧是默认；2026-11-24 起它的启动镜像也带 phone-initramfs，按分区名挂 userdata（[39](39-oneplus-6t.md) §1 为什么），QEMU 上 ✓（`make yocto-userdata-test`），同一天 6T 上 ✓（`d4856a3` 经 phone-initramfs 挂上 userdata，[39](39-oneplus-6t.md) §16.9；之后每一回整机都这样起来）。Android 的新分区机制（AVB、动态分区、Virtual A/B、dlkm 分区）Kario 要哪些，决定在 §7；动态分区（`super`）的构建、initramfs 和 RAUC 这一边 2026-11-29 做了，电脑上的测试 ✓，QEMU 上两个槽从 `super` 起来 ✓（`make yocto-super-test`），**未上真机**（§7.2）；AVB 的 vbmeta（构建、initramfs 在 QEMU 的磁盘上验它、防回滚）2026-11-29 做了，宿主机测试 ✓，QEMU 上 ✓（`make yocto-ota-test` 的 vbmeta 几段，§7.1）；这两个 QEMU 测试都是 2026-11-29 夜间整套里跑的，那次发布的 main 是 `10b018a`；锁上的 bootloader、Virtual A/B 和 dlkm 分区**未实现**。自己的产品板从按下电源键到出产线（引导链、救援模式、分区表、产线写什么、用谁的工具）在 §8，是设计，**未实现**。把另一个 A/B 槽的固件弄成和在跑的槽一样的 `phone-abcopy`（§3.7，2026-12-01）做了，电脑上的测试 ✓，**未上真机**。
 
 ## 0. 结论
 
-- Android 手机的分区按作用分几类（§1）。Kario 只写自己的几种角色：启动镜像（`boot`）、根文件系统（`root`）、数据（`data`）、持久区（`state`），另外擦掉 Android 的设备树覆盖层（`dtbo`）；验证元数据（`vbmeta`）、`misc`、固件、Android 自己的分区和这台手机独有的数据（EFS、`persist`）一律不写。
+- Android 手机的分区按作用分几类（§1）。Kario 只写自己的几种角色：启动镜像（`boot`）、根文件系统（`root`）、数据（`data`）、持久区（`state`），另外擦掉 Android 的设备树覆盖层（`dtbo`）；验证元数据（`vbmeta`）、`misc`、固件、Android 自己的分区和这台手机独有的数据（EFS、`persist`）一律不写（固件只有一个例外：手动跑的 `phone-abcopy --write` 把在跑的槽的固件拷到另一个槽，§3.7）。
 - 每块板子在板子文件里有一张分区表（`[partitions]`：分区名 → 角色，§2）；刷机脚本、initramfs、RAUC、更新包、chroot 套件都从它取名字。别的手机写自己的名字，代码不变。
 - 一加 6T 有两种布局（§3）：**userdata 布局**（现在的做法，默认：整个 userdata 是根文件系统）和 **A/B 布局**（根文件系统在 `system_a`、`system_b`，经 dm-verity 只读；数据在 userdata；RAUC 更新不在运行的那个槽，起不来时 ABL 退回另一个槽）。
 - 6T 的持久区（清除的请求、防盗锁的记录）留在 userdata 上的 `/var/lib/slots`（理由见 §3.4）；自己定分区表的产品板另给一个小的 `state` 分区，和 QEMU 的磁盘一样。
@@ -23,15 +23,15 @@
 | `dtbo_a`、`dtbo_b` | Android 的设备树覆盖层，ABL 叠到内核的设备树上 | 擦掉：不擦，ABL 会把它们叠到主线的设备树上，手机停在 fastboot（[39](39-oneplus-6t.md) §5） | `dtbo` |
 | `vbmeta_a`、`vbmeta_b` | Android 验证启动（AVB）的元数据：boot、system、vendor 的哈希和哈希树的描述，带签名 | 不写。解锁的 bootloader 对不上也启动（橙色状态；`boot_a` 里装着 Nura 的那台 6T 就是这样起来的）；别的手机要关掉验证时见 §3.3；A/B 布局的构建做出的 Kario 签名的 vbmeta 也不写（§7.1）；量产的手机反过来写它、锁上 bootloader（**未实现**） | `vbmeta` |
 | `system_a`、`system_b` | Android 的系统（6T 上是系统即根） | userdata 布局不碰；A/B 布局写 Kario 的根槽：ext4 加 dm-verity 的哈希树 | `root` |
-| `vendor_a`、`vendor_b`、`odm` | 厂商的 HAL、库、一部分固件 | 不写、不读：Kario 自带固件包（[39](39-oneplus-6t.md) §10）；留着，回 OxygenOS 时就不用再写 | `android` |
+| `vendor_a`、`vendor_b`、`odm` | 厂商的 HAL、库、一部分固件 | 不写、不读：Kario 自带固件包（[39](39-oneplus-6t.md) §10）；留着，回 OxygenOS 时就不用再写；6T 的 `odm_a/b` 是一对，`phone-abcopy` 手动跑时拷（§3.7） | `android` |
 | `userdata` | Android 的用户数据（加密的） | userdata 布局：整个是根文件系统；A/B 布局：`/var/lib`，数据和持久区 | `data` |
 | `metadata` | Android 10 起元数据加密的密钥 | 6T 上没有（**未核实**） | — |
 | `misc` | bootloader 消息（进 recovery、恢复出厂的命令）；有的手机的 A/B 槽元数据也在这里（展锐，§5） | 不写；6T 的槽在 GPT 属性里，不在这里 | `misc` |
 | `persist` | 传感器、指纹的校准，Wi-Fi 等的出厂数据（ext4），只有这台手机有 | 绝不写；在备份里（[39](39-oneplus-6t.md) §3.5）；以后要用校准时只读拷一份（**未实现**） | `efs` |
 | `modemst1`、`modemst2`、`fsg`、`fsc` | 基带的 EFS：IMEI、射频校准、运营商配置；`fsg` 是出厂的一份，`fsc` 是标记 | Kario 的代码绝不写：rmtfs 把它们交给基带，基带经它读写自己的 EFS；在备份里 | `efs` |
 | `oem_dycnvbk`、`oem_stanvbk` | 一加给基带设置做的备份（从名字看，**未核实**） | 绝不写（在禁写名单里）；不在脚本的备份里，手机上的分区图核实以后再加 | `android` |
-| `modem_a/b`、`dsp_a/b`、`bluetooth_a/b` | 基带、DSP、蓝牙的固件（`modem` 是 vfat，里面还有运营商的 MBN） | 不写、不读：固件来自 Kario 的固件包；VoLTE 要的 MBN 以后可能只读挂上 `modem` 去取（[39](39-oneplus-6t.md) §11.1） | `firmware` |
-| `xbl`、`abl`、`tz`、`hyp`、`aop`、`keymaster`、`cmnlib`、`devcfg`、`qupfw`、`storsec` | SoC 的引导链和 TrustZone：一阶段 bootloader（`xbl` 在两个 UFS LUN 上各一份，按槽切换）、ABL（fastboot 就在里面）、安全世界 | 绝不写；Kario 不做 bootloader（[27](27-usb-typec.md) §4.1） | `firmware` |
+| `modem_a/b`、`dsp_a/b`、`bluetooth_a/b` | 基带、DSP、蓝牙的固件（`modem` 是 vfat，里面还有运营商的 MBN） | 不写、不读：固件来自 Kario 的固件包；VoLTE 要的 MBN 以后可能只读挂上 `modem` 去取（[39](39-oneplus-6t.md) §11.1）；只有手动跑的 `phone-abcopy --write` 把在跑的槽的拷到另一个槽（§3.7） | `firmware` |
+| `xbl`、`abl`、`tz`、`hyp`、`aop`、`keymaster`、`cmnlib`、`devcfg`、`qupfw`、`storsec` | SoC 的引导链和 TrustZone：一阶段 bootloader（`xbl` 在两个 UFS LUN 上各一份，按槽切换）、ABL（fastboot 就在里面）、安全世界 | 刷机脚本绝不写；Kario 不做 bootloader（[27](27-usb-typec.md) §4.1）；只有手动跑的 `phone-abcopy --write` 把在跑的槽的拷到另一个槽（§3.7） | `firmware` |
 | `devinfo`、`frp`、`keystore`、`cdt`、`ddr`、`ssd`、`param`、`op2`、`reserve*` | bootloader 的解锁状态、Android 的恢复出厂保护、板子的数据、内存的训练结果、一加自己的 | 绝不写（`devinfo`、`cdt`、`ddr` 在禁写名单里）；其余是 Android 的，留着 | `android` |
 | `logdump`、`minidump`、`rawdump` | 崩溃转储（崩溃转储模式 `900e` 写的） | 不写；以后可以只读取出来查崩溃（[41](41-design-gaps.md) §13，**未实现**） | — |
 | `super` | 动态分区：`system`、`vendor`、`product` 都在它里面（Android 10 起出厂的手机） | 6T 上没有；有它的手机：写整个 `super`，Kario 的根槽是它里面的逻辑分区（§5、§7.2） | `super` |
@@ -167,7 +167,18 @@ chroot 套件的 `on-phone.sh partitions`（`facts` 里也有一节）就是第�
 
 - EFS（`modemst1`、`modemst2`、`fsg`、`fsc`）：rmtfs 按名字把它们交给基带，基带经它读写自己的 EFS；Kario 自己的代码和刷机脚本都不写。tqftpserv 把固件文件交给基带和 DSP，文件来自 Kario 的固件包，不读 `modem` 分区。
 - `persist`：校准。Kario 现在不读（传感器、指纹没做，[39](39-oneplus-6t.md) §11）；以后只读挂上、拷一份（[41](41-design-gaps.md) §15 第 3 条）。
-- 固件分区、`vendor`、`vbmeta`、`misc`、`frp`、`devinfo`：Android 的，刷机留着；回 OxygenOS 时两种布局一样，把同一个 OxygenOS 包的 `vbmeta`、`boot`、`dtbo`、`vendor`、`system` 写进两个槽，userdata 写空的 ext4，固件分区不写（[39](39-oneplus-6t.md) §9）。
+- 固件分区、`vendor`、`vbmeta`、`misc`、`frp`、`devinfo`：Android 的，刷机留着；回 OxygenOS 时两种布局一样，把同一个 OxygenOS 包的 `vbmeta`、`boot`、`dtbo`、`vendor`、`system` 写进两个槽，userdata 写空的 ext4，固件分区不写（[39](39-oneplus-6t.md) §9）。两个槽的固件不一样时，`phone-abcopy` 手动把在跑的槽的拷到另一个槽（§3.7）。
+
+### 3.7 另一个槽的固件：`phone-abcopy`（2026-12-01，**未上真机**）
+
+ABL 起另一个槽（A/B 刷入的槽、系统更新、退回）时，那一槽的整条引导链和固件都跟着换：另一个 LUN 上的 `xbl`，还有 `abl`、`tz`、`hyp`、`aop`、`modem`、`dsp`……。跑过 Android 的手机上，OxygenOS 每次升级只写不在用的槽，两个槽的固件可能是两个版本；另一个槽的旧固件起不起得来在这一槽上验过的 Kario、基带在它上面好不好，都说不准。以前的办法是 OxygenOS 装两次或者 LineageOS 的 copy-partitions（[39](39-oneplus-6t.md) §3.2）；`phone-abcopy` 在 Kario 里做同一件事。
+
+- 拷哪些：内核读到的 GPT（sysfs 里每个分区的 `PARTNAME` 和 `size`）里每一对 `<名字>_a`、`<名字>_b`，系统自己的除外（`boot`、`system`、`vendor`、`dtbo`、`vbmeta`：每个槽的系统自己带、自己写），`persist`、`modemst*`、`fsg`、`fsc` 不管叫什么都不碰；不成对的分区不动。6T 上是 27 对：`LOGO abl aop bluetooth cmnlib cmnlib64 devcfg dsp fw_4j1ed fw_4u1ea fw_ufs3`…`fw_ufs8 hyp keymaster mdtp mdtpsecapp modem odm qupfw storsec tz xbl xbl_config`（报告 016 的分区表，`programs/abcopycmd` 的测试就用它）。从在跑的槽拷到另一个槽：在跑的是 `phone-abslot slots` 的 `booted=`；A/B 布局里 dm-verity 打开的根（`root_a` 或 `root_b`）也要是这个槽。
+- 默认是演练：每一对一行（名字、大小、两边的设备、两边的 SHA-256 一样不一样），再列不拷的、不碰的、不成对的，最后说几对不一样、一共多大；只读，什么也不写。
+- `--write` 什么也不写就拒绝的：一对两边大小不一样、两个分区同名、设备的大小和 sysfs 说的不一样；在跑的槽不是下次启动的槽、没标成功；A/B 布局里打开的根和 `phone-abslot` 说的不是一个槽（更新在等重启）；Shell 这次开机有系统更新在装（`/var/lib/phone/shell/update-installing.json`），或者 RAUC 的 `Operation` 不是 `idle`（`busctl --auto-start=no`，RAUC 没跑就是没在装）；要写的分区只读（sysfs 的 `ro`）或者独占打不开（`O_EXCL`：挂着或者别人占着）。这些在写第一对以前都查，写保护的 LUN 不会写到一半才发现。
+- 每一对：先再问一次 `phone-abslot` 和两处更新；只写不一样的；独占打开，边读边算哈希，要和演练时算的一样，`fsync`、丢掉页缓存，再从设备读回来比哈希；不一样就停。写到一半停了（断电也一样）：下次启动的还是在跑的、标过成功的这个槽，另一个槽一半新一半旧的固件不会被启动；它说拷了哪几对，再跑一次 `--write` 补齐以前不要启动另一个槽。
+- 没有任何东西自动跑它：它不是服务，刷机脚本、系统更新都不调它；它是 `kario-system` 里的一个程序，在 USB 控制台里用 root 手动跑。6T 上怎么跑（只在稳定的手机上、先备份）见 [39](39-oneplus-6t.md) §15.7。
+- 没做的：写以前把另一个槽的旧固件存一份（[39](39-oneplus-6t.md) §15.7 让测试的人手动存）；别的手机上成对又是本机独有的分区（不碰的名单只按高通的写）：在别的手机上先看演练列的对不对。
 
 ## 4. 刷机脚本不写什么
 
@@ -211,6 +222,7 @@ chroot 套件的 `on-phone.sh partitions`（`facts` 里也有一节）就是第�
 | `cmd/phone-rescue`（Go）、`tools/rescue_test.py`、`yocto/qemu-rescue-test.py` | 救援模式（§8.4）。`phone-rescue`：两个键分在两个输入设备上也认、只按一个不进、等输入设备出来、没有设备时说哪个键没有、只报边沿的键按收到的按下算；画面上下移动、选、返回，开始时还按着的键要先松开，主画面没有返回，清除默认是取消，日志翻页，没按键时超时，按宽度折行。`rescue` 脚本（`slot-abl`、`slot-choose`、`data-wipe` 一起 source，替身记下调用，PATH 上只有 busybox 有的那几样）：好的槽三次没健康第四次进、计数从头来、计数文件只解析不执行，充电和工厂模式的开机不算；计数和清除请求都整个写（改名前后都 sync）；只认 USB 和 SD 卡上的 vfat、exFAT，手机自己的存储不认；存日志进一个新目录、两次两个，卡上原有的不动；清除先问，取消什么也不写，有状态分区时重做数据分区、身份和防盗锁的记录留下，没有状态分区时就地清空、不重做，失败时说原因、请求留着；装更新时 RAUC 拿到 `--override-boot-slot=<好的槽>`、只读挂卡、分区名的链接和 `/var/lib/slots` 都对，名字怪的包不列，取消、返回不装，签名不对时说 RAUC 的原因，没有包、没有 RAUC、没有状态分区时说明；没有 `phone-rescue` 时退回原来的路；语言只认 `lang=<代码>`；除了清除，数据分区从不挂；`slot-init` 在选槽以前、`exec sh` 以前调它。QEMU 的按键驱动：按住两个键直到主画面出来，选一项先移到它再回车，等最后一个键之后的画面，没有这一项、没有主画面、QEMU 不收按键时失败 |
 | `make yocto-rescue-test`（QEMU，`qemu-rescue.sh`） | 一块 A/B 磁盘开 7 次：三次不健康（没有显示设备）以后第四次自己进救援模式、状态分区里的计数对；经 QMP 在 USB 键盘上按住音量下和电源键进：看日志、存到 U 盘（FAT 映像）、从 U 盘装构建的整包、重启后槽 b 在试用；再进：清除先取消、再清除，数据分区里放的文件没了。✓（2026-11-30，QEMU 的构建：9 项都过；从 U 盘装大约 110 秒） |
 | `scripts/yocto-check.py` | 新的配方、类、脚本（shellcheck） |
+| `programs/abcopycmd`（`phone-abcopy`，§3.7） | 假的 sysfs 和设备文件，分区表是报告 016 里 6T 的（27 对固件）：演练列出 27 对、哪些一样哪些不一样、不拷的，什么也不写；`--write` 只写不一样的，写完和在跑的槽的一个字节不差，系统的、本机独有的不动，再跑一次什么也不写；在跑的是 b（`root_b`）时从 b 拷到 a；什么也不写就拒绝的 11 种（下次启动的是另一个槽、没标成功、打开的根和 bootloader 说的不是一个槽、Shell 这次开机在装、Shell 的记录读不了、RAUC 在装、一对大小不一样、设备大小和 sysfs 不一样、两个分区同名、倒数第二对只读、没有 `phone-abslot`），要写的分区打不开时也什么都不写；上次开机的记录、RAUC 没跑、没有 `busctl` 时照常拷；中途 RAUC 开始装，拷完两对就停，其余不动；读回来不一样时停下、说哪一对写了一半；`stage.sh` 和 `kario-system` 里有它。有 root、`losetup`、`sgdisk` 时再对着环回设备上 sgdisk 写的 GPT 跑一遍（内核读到的分区名、别人独占着的分区、从设备读回来），否则跳过：构建机上不是 root，**没跑过** |
 
 没有测试跑过的：`phone-fajita-ab.yml` 里的 `vbmeta` 没构建过，**未验证**（QEMU 的构建 2026-11-29 用 `phone-avb.bbclass` 和 `avbtool-native` 做了 vbmeta，更新包带着它，QEMU 上为它加的两段（[25](25-system-update.md) §3）同一天通过 ✓）；`slot-init` 里 A/B 的那一段过了打开槽的部分（数据分区、`phone-abslot` 写槽的状态、`switch_root`）在真的内核上（`super-test.py` 在假的根上跑过整段，QEMU 上只跑到槽打开、验不过时重启或停住，§3.3；userdata 布局的那一段在 QEMU 上整段跑过）；更新包里的启动槽（6T 的更新包照 `phone-bundle.bb` 带上它，2026-11-27 构建过一个：008 的试用 A/B 镜像的，[39](39-oneplus-6t.md) §11；2026-11-29 又一个，011 的 `trial-ab`；包里有什么没拆开看过，也没装过）；`phone-abboot.bbclass`、`phone-fajita-ab.yml`、`rauc-conf` 生成的 `system.conf` 2026-11-24 起构建过多次，镜像没开过机；动态分区：`phone-super.bbclass` 没在 bitbake 里构建过（它的命令在 `super-test.py` 里跑过；`make yocto-super-test` 的 `super` 是 `qemu-super.py` 写的，initramfs 和它里面的 `dmsetup` 是构建出来的）；手机上的一切。
 
@@ -490,6 +502,7 @@ bootloader 一开始就锁着，不放到最后锁：解锁、上锁都清数据
 - A/B 布局的镜像构建过多次（2026-11-24 起，最近 2026-11-29 的 `trial-ab`），都没开过机，整个**未上真机**；上手机前要查的在 [39](39-oneplus-6t.md) §15。
 - 回 OxygenOS（[39](39-oneplus-6t.md) §15.2 的第一步）2026-11-29 没成（报告 011 §3）：`yocto/fajita-flash.sh -y --stock <目录> restore` 写了原厂的 `boot_a/b`、`dtbo_a/b`，擦了 userdata，最后的 `fastboot -w` 报 `mke2fs failed with status 1`、`Cannot generate image for userdata`（platform-tools 里没有 fastboot 用的 `mke2fs`，系统的 `mke2fs` 1.47.0 不支持 `-E android_sparse`）；OxygenOS 一直重启，ABL 的 `slot-retry-count:a` 数到 0，`fastboot boot` 也是 `Load Error`；`fastboot set_active a` 再刷回 Kario 才好。原因的推断和之后 `restore` 的改动（不再用 `fastboot -w`，userdata 写脚本自己做的空 ext4，同一个包的五个镜像写进两个槽，写以前核对）在 [39](39-oneplus-6t.md) §16.18，**未上真机**。这一步在手机上走通以前，A/B 布局不上手机。
 - 6T 的 ABL 怎么处理 GPT 属性（7 次、退回、`set_active` 清不清成功标记、换不换 `xbl` 的 LUN）是照高通公开的源码读的，**未核实**。
+- `phone-abcopy`（§3.7）：电脑上的测试 ✓，**未上真机**；Linux 下写不写得了 `xbl_b` 所在的 UFS 启动 LUN（写保护）、ABL 换槽时是不是真的换 `xbl` 的 LUN，**未核实**；写以前存一份另一个槽的旧固件、按板子写成对的本机独有分区的名单（现在只有高通的名字），**未实现**。
 - 6T 上好的（标过成功的）槽验不过：initramfs 把它标成不可启动、另一个标着成功的槽设成活动（§3.3），宿主机测试 ✓，ABL 是不是真的照这样起另一个**未上真机**（[39](39-oneplus-6t.md) §15.4 第 4 步）；换过去以后 Shell 说一声**未实现**；另一个槽也没标成功时无处可去，照旧一直重启（救援模式的按键还能进），要不要这时进救援模式**未实现**。
 - 动态分区（`super`）：构建、initramfs、RAUC 做了，**未上真机**，`make yocto-super-test` 2026-11-29 在 QEMU 上通过 ✓（RAUC 往 `super` 里的槽装更新在 QEMU 上没跑过）；刷机脚本还不写 `super`，更新不改逻辑分区的大小（§7.2）。
 - 展锐放在 `misc` 里的槽元数据、关掉验证的空 vbmeta：**未实现**（§5、§3.3）。

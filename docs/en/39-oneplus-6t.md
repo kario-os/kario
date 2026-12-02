@@ -58,10 +58,11 @@ These steps are the community's; Kario has not tried them (**not tried on a phon
 
 ### 3.2 The same firmware in both slots
 
-The 6T has A/B slots, and the other slot may hold older firmware. Kario's boot image goes to both slots (§6), and when the bootloader falls back to the other slot it uses that slot's modem and other firmware, so both slots must match. Two ways:
+The 6T has A/B slots, and the other slot may hold older firmware. Kario's boot image goes to both slots (§6), and when the bootloader falls back to the other slot it uses that slot's modem and other firmware, so both slots must match. Three ways:
 
 - Install the same full 11.1.2.2 package twice through Local upgrade (each install goes to the slot not in use).
 - Or, following LineageOS's install guide for fajita, `adb sideload` its copy-partitions package in its recovery, which copies slot a's partitions to slot b.
+- Or from Kario (images from 2026-12-01 on): `phone-abcopy` copies the running slot's firmware to the other slot (§15.7, [43](43-phone-partitions.md) §3.7, **not tried on a phone**). It is needed before Kario starts the other slot for the first time (15.3).
 
 ### 3.3 Unlocking the bootloader
 
@@ -930,7 +931,7 @@ The low-memory cleanup and the kernel's OOM killer ([17](17-app-sandbox.md) §5.
 
 The userdata layout has no Kario A/B system slots, dm-verity or RAUC (§11): incremental bundles, resuming and background updates cannot be checked (§14.16). What can be looked at is Android's two boot slots. The A/B layout's checks (partition sizes, going back to OxygenOS, flashing, the first boot, system updates and falling back) are in §15.
 
-- Run: `phone-abslot status` after the first boot; reboot into fastboot, `fastboot getvar current-slot`, and both slots' `slot-successful`, `slot-retry-count` and `slot-unbootable` in `fastboot getvar all`; what Settings › System update says. Optionally, and only with Kario in both `boot_a` and `boot_b` (`flash` writes both slots) and the same firmware in both slots (§3.2): `fastboot --set-active=b`, then after boot slot b is `successful` in `phone-abslot status`.
+- Run: `phone-abslot status` after the first boot; reboot into fastboot, `fastboot getvar current-slot`, and both slots' `slot-successful`, `slot-retry-count` and `slot-unbootable` in `fastboot getvar all`; what Settings › System update says. Optionally, and only with Kario in both `boot_a` and `boot_b` (`flash` writes both slots) and the same firmware in both slots (§3.2, §15.7): `fastboot --set-active=b`, then after boot slot b is `successful` in `phone-abslot status`.
 - Expect: the slot this boot came from is `successful`, and what the bootloader says matches what `phone-abslot` wrote; Settings says this phone cannot install system updates (`system.update`'s `supported` is false).
 - Record in: the "A/B slots" row of the table in §1 and the "Slot" row of the table in §8 here; [41](41-design-gaps.md) §3.
 - Do not: `fastboot --set-active` a slot that is not Kario's; change the GPT's attributes by hand.
@@ -2325,7 +2326,7 @@ Record in: the sentence at the end of §9.1 (its going-back half), the "**not tr
 
 ### 15.3 Flashing and the first boot
 
-1. First give one slot a system that starts: flash Kario's userdata layout with §6 and boot it once (it marks its slot successful), or 15.2's OxygenOS. Use images built with `KASEXTRA=yocto/kas/ab-debug.yml` (the bring-up USB console, the boot log on the screen, §4). `yocto/fajita-flash.sh --layout ab -d <images directory> flash`: it first prints both slots' state and which slot it uses (`slot b gets this build; slot a, marked successful, stays as it is (boot_a dtbo_a system_a), and userdata with it`), the size of each partition it writes and of its image, then writes that one slot's `boot` and `system`, erases its `dtbo`, makes it active, prints the slots' state again and reboots. The other slot and userdata are left alone: OxygenOS does not start on an empty userdata (§9), and the userdata layout's Kario has its root there. Below, b is the slot written and a the one kept; the other way round, swap a and b.
+1. First give one slot a system that starts: flash Kario's userdata layout with §6 and boot it once (it marks its slot successful), or 15.2's OxygenOS. Then make the other slot's firmware the same as this slot's (15.7, in the userdata layout's Kario): the A/B flash writes the other slot, and starting it runs that slot's own firmware. Use images built with `KASEXTRA=yocto/kas/ab-debug.yml` (the bring-up USB console, the boot log on the screen, §4). `yocto/fajita-flash.sh --layout ab -d <images directory> flash`: it first prints both slots' state and which slot it uses (`slot b gets this build; slot a, marked successful, stays as it is (boot_a dtbo_a system_a), and userdata with it`), the size of each partition it writes and of its image, then writes that one slot's `boot` and `system`, erases its `dtbo`, makes it active, prints the slots' state again and reboots. The other slot and userdata are left alone: OxygenOS does not start on an empty userdata (§9), and the userdata layout's Kario has its root there. Below, b is the slot written and a the one kept; the other way round, swap a and b.
 2. The first boot, through the USB console (§7): `dmesg | grep phone-initramfs` has `slot b (…, verified)`; where userdata already holds an ext4 (OxygenOS's `/data`, the userdata layout's root) there is no `making it anew`, and that is what is mounted; `findmnt /` is `/dev/mapper/root_b`, read-only, `findmnt /var/lib` is userdata, read-write; `cat /var/lib/slots/boot` has `booted=b` (until it is marked good, `good=a`: a is the slot marked successful, and the Shell installs no update meanwhile); `grep -o 'androidboot.slot_suffix=[^ ]*' /proc/cmdline` ([43](43-phone-partitions.md) §3.3 says there is none); `journalctl -b -u phone-ota-good`: the health check passed, `rauc status mark-good`; after that `phone-abslot status` shows b `successful`; `journalctl -b -u phone-qcom-abslot` says it did not start (`phone.layout=ab`).
 3. `rauc status`: the root slots are `system_a` and `system_b`, each with a boot slot, b running and good; a still holds the system it had, which RAUC does not read: it is good or bad as it is marked successful or not, and the first update writes it ([43](43-phone-partitions.md) §3.5).
 4. Reboot into fastboot, `yocto/fajita-flash.sh slots`, and compare with step 3 of 15.1: b is `successful yes`; whether `retry-count` counted down from 7 between the flash and the successful mark (how ABL counts is read from its source, [43](43-phone-partitions.md) §3.3).
@@ -2382,6 +2383,47 @@ In both layouts (the userdata layout's can be done before 15.2).
 3. Damage it once (only on data that does not matter): from the computer `fastboot boot` the diagnostic image (§16.1), `debugfs -w /dev/sda17` to remove a test file's directory entry as `yocto/qemu-userdata.sh` does and `feature needs_recovery`, then warm-reboot into Kario: the log has `more than a preen can fix: repairing` and `checked and repaired`, the notification centre has 「设置 · 有些文件修复过了」 (Settings · Some files were repaired), and the file is in `/lost+found`; force it off once more: the next start repairs nothing and tells nothing.
 
 Record in: [43](43-phone-partitions.md) §8.7.
+
+### 15.7 The other slot's firmware the same as the running one's ([43](43-phone-partitions.md) §3.7, **not tried on a phone**)
+
+Do it once before Kario starts the other slot for the first time (the slot 15.3's A/B flash writes): starting that slot, ABL runs its whole boot chain and firmware (§3.2). Only on a stable phone: the userdata layout's Kario used for a day at least, the modem and Wi-Fi working (as in report 016); not just after a flash, a slot change or with an update waiting. First make the backup of §3.5 (`fajita-flash.sh` checks it at every flash); **without a backup, do not do this section**. The image: the userdata layout's test image built from this tree from 2026-12-01 on (with the USB console; `ls -l /usr/bin/phone-abcopy` shows it). The battery above 50%, on the charger. Below, a is the slot running and b the other; the other way round, swap a and b.
+
+1. Which slot's firmware to keep: in fastboot, `yocto/fajita-flash.sh slots`: `current-slot` must be the slot the phone has been using, `successful yes` (a in report 016); its firmware goes to the other slot. If it is not, stop here and hand the output to the owner. Then start Kario.
+2. The dry run (nothing written), in the USB console:
+
+```
+mkdir -p /var/lib/kario-test
+phone-abslot status > /var/lib/kario-test/abcopy-slots.txt
+phone-abcopy > /var/lib/kario-test/abcopy-dry.txt; echo "exit $?"
+```
+
+   Expected: `exit 0`; the first line `phone-abcopy: slot a runs; its firmware goes to slot b`; then 27 lines, a pair each ([43](43-phone-partitions.md) §3.7's list), the last column `differs` or `the same`, the devices `sd…` to `sd…` (`xbl` is `sdb1 to sdc1`); a line `not copied, each slot's system writes them: boot dtbo system vbmeta vendor`, no `never copied` line; the last line `a dry run, nothing written: N of 27 differ (…)`.
+   - `0 of 27 differ`: the two slots' firmware is the same already; this section ends here, just record it.
+   - `--write would refuse now: …` or `exit 1`: do as it says. `is not marked successful`: in the userdata layout `phone-qcom-abslot` marks it at boot, see `journalctl -b -u phone-qcom-abslot`; `boots next, not slot a`: restart first. Anything else (not 27 pairs, a name not in the list, a pair's sizes differing): go no further and hand the output to the owner.
+3. First save the other slot's firmware that is to be overwritten (only the pairs that differ; a few hundred MB, which userdata has room for):
+
+```
+mkdir -p /var/lib/kario-test/fw-b
+phone-abcopy | while read n size unit from x to state; do [ "$state" = differs ] && dd if=/dev/$to of=/var/lib/kario-test/fw-b/${n}_b.img bs=1M; done
+(cd /var/lib/kario-test/fw-b && sha256sum *.img > SHA256SUMS && ls -l)
+```
+
+   As many files as step 2's `differ`. Fetch the whole of `fw-b/` to the computer as §14.1 says, and keep it with §3.5's backup (the phone's copy can go after step 5).
+4. Write: on the charger, leave the phone alone:
+
+```
+phone-abcopy --write | tee /var/lib/kario-test/abcopy-write.txt; echo "exit $?"
+```
+
+   Expected: a line `copied <name>_a to <name>_b (…), read back the same` for each pair that differs, the last line `slot b's firmware is slot a's: N copied, M the same already`, `exit 0`; a few hundred MB take a minute or two, note how long.
+   - `refused, nothing written: …`: nothing was written. `read-only` or `device or resource busy`: hand the whole output to the owner and do not try again; anything else, do as it says.
+   - `stopped: …`: it says which pairs are copied and which one is partly written. The phone still starts from a (a was not written, and a still boots next). Once the cause is gone, run `phone-abcopy --write` again, until the last line is `slot b's firmware is slot a's`; until then **do not** start slot b (no `fastboot --set-active=b`, no 15.3).
+5. Check: `phone-abcopy > /var/lib/kario-test/abcopy-after.txt` says `0 of 27 differ`. Restart: it starts from a, as before (the modem, Wi-Fi, calls, §8); in fastboot `yocto/fajita-flash.sh slots` is as in step 1 (`current-slot: a`, a `successful yes`). Where slot b still holds OxygenOS, it runs on a's firmware from now on (as it should anyway when both slots got the same 11.1.2.2 package, §3.2).
+6. Only after this, 15.3: the A/B flash writes b, and b starts on the same firmware as a.
+
+Record in: §3.2 (this way tried on a phone), §16; the "**not tried on a phone**" of [43](43-phone-partitions.md) §3.7 and §9. Hand back `abcopy-slots.txt`, `abcopy-dry.txt`, `abcopy-write.txt`, `abcopy-after.txt` and `fw-b/SHA256SUMS`; the firmware files themselves stay on the computer.
+
+Not to do (besides §14.1's): do it on a phone that is not stable, or without a backup; run `--write` on a slot that is not the one the phone has been using; write `fw-b/` back yourself (ask the owner when it has to go back); `dd` to any other partition.
 
 ## 16. What the phone showed (2026-11-22 to 11-30)
 

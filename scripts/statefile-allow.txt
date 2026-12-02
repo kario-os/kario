@@ -163,6 +163,8 @@ hal/usbhost/usbhost.go:Authorize 1 sys
 hal/vibrator/vibrator.go:Vibrate 1 sys
 location/sim.go:Feed 1        sys
 location/stream.go:open 1     sys
+programs/abcopycmd/main.go:copyPair 1 sys
+programs/abcopycmd/main.go:writable 1 sys
 programs/displayd/drm_linux.go:readKMS 1 sys
 shell/cgroup.go:cgWrite 1     sys
 shell/hotspot.go:setForwarding 1 sys
