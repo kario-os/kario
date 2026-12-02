@@ -1129,6 +1129,10 @@ struct Renderer {
     wakes: u64,
     #[cfg(test)]
     woke: Vec<Instant>,
+    /// When the loop took each event (the frames merged into one with
+    /// it), where a test keeps them.
+    #[cfg(test)]
+    taken: Vec<Instant>,
     /// The CPU it has used since it started, the summary's cpu_time.
     cpu: perf::Cpu,
     /// A finger the renderer may follow itself, the page it drags, the
@@ -1198,6 +1202,8 @@ impl Renderer {
             wakes: 0,
             #[cfg(test)]
             woke: Vec::new(),
+            #[cfg(test)]
+            taken: Vec::new(),
             cpu: perf::Cpu::now(),
             finger: None,
             pull: None,
@@ -1211,6 +1217,8 @@ impl Renderer {
     /// file.
     fn run(&mut self) {
         while let Some(ev) = self.next() {
+            #[cfg(test)]
+            self.taken.push(Instant::now());
             if !self.handle(ev) {
                 break;
             }
@@ -1566,7 +1574,10 @@ impl Renderer {
         // On the panel, frames waiting already go into this one: no more
         // are drawn than it shows.
         if self.display.is_some() && self.lit {
-            self.received += self.inbox.frames(&mut self.doc, self.dump.as_mut(), &mut marks);
+            let merged = self.inbox.frames(&mut self.doc, self.dump.as_mut(), &mut marks);
+            #[cfg(test)]
+            self.taken.extend(std::iter::repeat_n(t_in, merged as usize));
+            self.received += merged;
         }
         self.state.frame = self.received;
         self.trace.perf.named(&marks.ids, &marks.stamps, marks.start, perf::mono());
@@ -2470,16 +2481,34 @@ mod tests {
 
     /// What a renderer on a panel of no device at 60 Hz did with events fed
     /// to it, each so many ms after the start: each picture handed over and
-    /// when, the messages it sent and when, when each event went in, and
-    /// its gate's numbers (perf.rs).
+    /// when, the messages it sent and when, when each event went in and
+    /// when its loop took it, and its gate's numbers (perf.rs).
     struct Seen {
         shown: Vec<(Instant, Vec<u8>)>,
         sent: Vec<(Instant, serde_json::Value)>,
         fed: Vec<Instant>,
+        taken: Vec<Instant>,
         perf: serde_json::Value,
         spare: Vec<Vec<u8>>,
         woke: Vec<Instant>,
         compared: Vec<Instant>,
+    }
+
+    impl Seen {
+        /// When the loop took fed event i (on a crowded machine well after
+        /// it came), and when the first picture drawn after reached the
+        /// panel: a motion the event turns round turns there. Until the
+        /// loop took it one picture at most reached the panel, counted, not
+        /// timed: the step on its way when it came, or the one drawn for
+        /// the event before, taken meanwhile (an event waiting goes before
+        /// a step due).
+        fn took(&self, i: usize) -> (Instant, Instant) {
+            let at = self.taken[i];
+            let from = i.checked_sub(1).map_or(self.fed[i], |j| self.fed[i].max(self.taken[j]));
+            let behind = self.shown.iter().filter(|(t, _)| *t > from && *t < at).count();
+            assert!(behind <= 1, "event {i} waited behind {behind} pictures");
+            (at, self.shown.iter().map(|(t, _)| *t).find(|t| *t > at).unwrap_or(at))
+        }
     }
 
     fn live(fonts: &'static canvas::Fonts, feed: Vec<(u64, Event)>, snaps: &str, prep: fn(&mut Renderer)) -> Seen {
@@ -2508,7 +2537,7 @@ mod tests {
         let fed = feeder.join().unwrap();
         let shown = r.display.as_mut().and_then(|d| d.log.take()).unwrap_or_default();
         let compared = r.display.as_mut().map(kms::Display::compared).unwrap_or_default();
-        Seen { shown, sent: SENT.with(|s| s.take()), fed, perf: r.summary(&r.play_now()), spare: std::mem::take(&mut r.spare), woke: std::mem::take(&mut r.woke), compared }
+        Seen { shown, sent: SENT.with(|s| s.take()), fed, taken: std::mem::take(&mut r.taken), perf: r.summary(&r.play_now()), spare: std::mem::take(&mut r.spare), woke: std::mem::take(&mut r.woke), compared }
     }
 
     /// A page with a field being typed in (its cursor blinks), and more.
@@ -2782,9 +2811,7 @@ mod tests {
         };
         let (y, bg) = plain_row(fonts, &["retro", "light"]);
         let run = live(fonts, vec![(0, page("t/a", "retro", "", 0)), (300, page("t/b", "light", "push", 1)), (360, page("t/a", "retro", "pop", 2))], "", |_| {});
-        let back = run.fed[2];
-        // The step on its way when Back came may still show.
-        let taken = back + Duration::from_millis(PERIOD_MS + 3);
+        let (back, taken) = run.took(2);
         let edge = |pic: &[u8]| first(pic, y, &[bg[1]]).unwrap_or(LIVE.0 as usize);
         let at_back = run.shown.iter().filter(|(t, _)| *t <= taken).map(|(_, p)| edge(p)).min().unwrap();
         assert!((20..220).contains(&at_back), "the push was half-way when Back came: its page's edge at {at_back}");
@@ -2841,7 +2868,8 @@ mod tests {
         motion::dimmed(&mut dimmed, &under);
         let feed = vec![(0, rows_page("t/a", "retro", 12, "", 0)), (300, rows_page("t/n", "light", 0, "drop", 1)), (360, rows_page("t/a", "retro", 12, "lift", 2))];
         let run = live(fonts, feed, "", |_| {});
-        let (came, back) = (run.fed[1], run.fed[2]);
+        let came = run.fed[1];
+        let (back, taken) = run.took(2);
         let rows = |pic: &[u8], ys: std::ops::Range<usize>| ys.map(|y| row_of(pic, y)).collect::<Vec<_>>();
         // How far down the centre shows: its rows, then the page under it.
         let edge = |pic: &[u8]| (top..bottom).find(|&y| row_of(pic, y)[x] != bg).unwrap_or(bottom);
@@ -2850,7 +2878,6 @@ mod tests {
             let e = edge(p);
             assert!(rows(p, e..bottom) == rows(&dimmed, e..bottom), "{} ms in: under the centre's edge at {e}, the page under it, dimmed where it was", t.saturating_duration_since(came).as_millis());
         }
-        let taken = back + Duration::from_millis(PERIOD_MS + 3);
         let down: Vec<usize> = moving.iter().filter(|(t, _)| *t <= taken).map(|(_, p)| edge(p)).collect();
         assert!(down.windows(2).all(|w| w[1] >= w[0]), "it came down: {down:?}");
         let at_back = down.iter().copied().max().unwrap_or(top);
@@ -2948,8 +2975,7 @@ mod tests {
 
         // Back while it grows: it shrinks back from where it is.
         let run = live(fonts, vec![(0, launcher("", 0)), (300, opened(0, 1)), (370, launcher("pop", 2))], "", |_| {});
-        let back = run.fed[2];
-        let taken = back + Duration::from_millis(PERIOD_MS + 3);
+        let (_, taken) = run.took(2);
         let area = |p: &[u8]| box_of(p, rows, bg[1]).map_or(0, |(_, a)| a);
         let at_back = run.shown.iter().filter(|(t, _)| *t > run.fed[1] && *t <= taken).map(|(_, p)| area(p)).max().unwrap_or(0);
         assert!(at_back > 0 && at_back < page_area, "it was part way out when Back came: {at_back} of {page_area}");
@@ -2997,7 +3023,7 @@ mod tests {
             (995, page("t/h", "", "pop", 4)),
         ];
         let run = live(fonts, feed, "", |_| {});
-        let (back, again) = (run.fed[3], run.fed[4]);
+        let (back, again) = (run.took(3).0, run.took(4).0);
         let ms = |t: Instant| t.saturating_duration_since(back).as_secs_f32() * 1000.0;
         let top_edge = |pic: &[u8]| first(pic, y, &[bg[2]]).unwrap_or(LIVE.0 as usize) as f32;
         let mid_edge = |pic: &[u8]| first(pic, y, &[bg[1], dim(bg[1])]).unwrap_or(LIVE.0 as usize) as f32;
@@ -3230,7 +3256,7 @@ mod tests {
         assert!(!toast.is_empty(), "the toast has a colour of its own");
         let shows_toast = |p: &[u8]| row_of(p, y).iter().any(|c| toast.contains(c));
         let run = live(fonts, vec![(0, page("t/a", "retro", "", 0)), (300, with_toast("push"))], "", |_| {});
-        let came = run.fed[1];
+        let came = run.took(1).0;
         let ms = |t: Instant| t.saturating_duration_since(came).as_millis() as u64;
         let push: Vec<(u64, bool)> = run.shown.iter().filter(|(t, _)| *t > came && ms(*t) < 180).map(|(t, p)| (ms(*t), shows_toast(p))).collect();
         assert!(push.len() >= 5, "the push stepped: {push:?}");
@@ -3734,7 +3760,7 @@ mod tests {
         feed.extend((1..=6u64).map(|k| finger(m0, 330 + 10 * k, 1, touch::Phase::Move, 120.0, 250.0 - 15.0 * k as f32)));
         feed.push(finger(m0, 392, 1, touch::Phase::Up, 120.0, 160.0));
         let run = live(fonts, feed, "", |_| {});
-        let (open, down) = (run.fed[1], run.fed[2]);
+        let (open, down) = (run.took(1).0, run.took(2).0);
         assert!(run.shown.iter().any(|(t, p)| *t > open && *t < down && *p != list), "it was growing when the finger came");
         let next = run.shown.iter().find(|(t, _)| *t > down).map(|(t, p)| (t.saturating_duration_since(down).as_millis() as u64, p));
         assert!(next.is_some_and(|(ms, p)| *p == list && ms <= 2 * PERIOD_MS), "the list settled on the panel at the finger: {:?}", next.map(|n| n.0));
@@ -3803,7 +3829,7 @@ mod tests {
         landed["transition"] = serde_json::json!({"kind": "push", "n": 1});
         feed.push((900, Event::Line(landed.to_string())));
         let run = live(fonts, feed, "", |_| {});
-        let (moved, up, shell) = (run.fed[2], run.fed[12], run.fed[13]);
+        let (moved, up, shell) = (run.took(2).0, run.took(12).0, run.took(13).0);
         let red_end = |p: &[u8]| row_of(p, y).iter().rposition(|c| *c == red);
         let during: Vec<usize> = run.shown.iter().filter(|(t, _)| *t > moved && *t <= up).filter_map(|(_, p)| red_end(p)).collect();
         let at_finger: Vec<usize> = (1..=10).map(|k| b - 12 * k).collect();
@@ -3858,14 +3884,14 @@ mod tests {
         feed.extend((1..=10u64).map(|k| finger(m0, 556 + 16 * k, 1, touch::Phase::Move, 100.0 + 12.0 * k as f32, fy)));
         feed.push(finger(m0, 820, 1, touch::Phase::Up, 220.0, fy));
         let run = live(fonts, feed, "", |_| {});
-        let (caught, again) = (run.fed[8], run.fed[9]);
+        let (caught, again) = (run.took(8).0, run.took(9).0);
         let red_end = |p: &[u8]| row_of(p, y).iter().rposition(|c| *c == red).unwrap_or(0);
         let settled = caught + Duration::from_millis(2 * PERIOD_MS + 3);
         let at_catch = red_end(&run.shown.iter().rfind(|(t, _)| *t <= settled).unwrap().1);
         assert!(at_catch < b - 60, "it went on sliding after the finger let go: at {at_catch}, let go at {}", b - 60);
         let held: Vec<usize> = run.shown.iter().filter(|(t, _)| *t > settled && *t <= again).map(|(_, p)| red_end(p)).collect();
         assert!(held.iter().all(|e| *e == at_catch), "it stopped where the finger caught it ({at_catch}): {held:?}");
-        let dragged: Vec<usize> = run.shown.iter().filter(|(t, _)| *t > again && *t <= run.fed[19]).map(|(_, p)| red_end(p)).collect();
+        let dragged: Vec<usize> = run.shown.iter().filter(|(t, _)| *t > again && *t <= run.took(19).0).map(|(_, p)| red_end(p)).collect();
         assert!(dragged.windows(2).all(|w| w[1] >= w[0]) && dragged.last() > Some(&at_catch), "the second finger took it back: {dragged:?}");
         let msgs: Vec<serde_json::Value> = run.sent.iter().filter(|(_, m)| m["t"] == "drag" || m["t"] == "touch").map(|(_, m)| m.clone()).collect();
         assert_eq!(said(&msgs), ["touch down", "side start 1", "side cancel 1"]);
@@ -3893,7 +3919,7 @@ mod tests {
         feed.push(finger(m0, 480, 1, touch::Phase::Down, 120.0, 200.0));
         feed.push(finger(m0, 540, 1, touch::Phase::Up, 120.0, 200.0));
         let run = live(fonts, feed, "", |_| {});
-        let (up, caught) = (run.fed[8], run.fed[9]);
+        let (up, caught) = (run.took(8).0, run.took(9).0);
         let flung: Vec<&Vec<u8>> = run.shown.iter().filter(|(t, _)| *t > up && *t <= caught).map(|(_, p)| p).collect();
         assert!(flung.windows(2).filter(|w| w[0] != w[1]).count() >= 4, "it scrolled on after the finger let go: {} pictures", flung.len());
         let msgs: Vec<serde_json::Value> = run.sent.iter().filter(|(_, m)| m["t"] == "drag" || m["t"] == "touch").map(|(_, m)| m.clone()).collect();
