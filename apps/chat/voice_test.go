@@ -2,12 +2,16 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/kario-os/kario/audio"
+	"github.com/kario-os/kario/audio/voice"
 	"github.com/kario-os/kario/sdk"
 	"github.com/kario-os/kario/statefile/statefiletest"
 )
@@ -32,6 +36,50 @@ func TestVoiceCutShortLeavesNothing(t *testing.T) {
 	})
 	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
 		t.Fatalf("left in the app's data: %v", ents)
+	}
+}
+
+type logLines chan string
+
+func (l logLines) Write(p []byte) (int, error) {
+	l <- string(p)
+	return len(p), nil
+}
+
+// Playing a message logs its length and whether there is sound in it: the
+// selftest's case fails on a message that plays silence.
+func TestVoicePlaybackLog(t *testing.T) {
+	c, _, _ := started(t)
+	lines := make(logLines, 8)
+	log.SetOutput(lines)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	take := make([]int16, 1500*audio.Rate/1000)
+	var mic audio.Mic
+	mic.Next(take)
+	for _, tc := range []struct {
+		pcm  []int16
+		want string
+	}{
+		{take, "voice message: 1500 ms, peak "},
+		{make([]int16, len(take)), "voice message: 1500 ms, silent (peak "},
+	} {
+		raw, err := voice.Encode(tc.pcm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "voice-1.opus")
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.app.Post(func() { c.playVoice(&message{voice: path}) })
+		select {
+		case l := <-lines:
+			if !strings.Contains(l, tc.want) {
+				t.Fatalf("logged %q, want %q", l, tc.want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("nothing logged, want %q", tc.want)
+		}
 	}
 }
 

@@ -7,6 +7,22 @@ import (
 	"testing"
 )
 
+// app-log finds a Go app's line by what it logged: the time its log puts
+// after the app's prefix is left out. Other lines stay as they are.
+func TestAppLogLineWithoutTime(t *testing.T) {
+	for _, tc := range []struct{ id, line, want string }{
+		{"com.phone.chat", "com.phone.chat: 2026/12/01 04:35:07 voice message: 1500 ms, peak -8 dBFS", "com.phone.chat: voice message: 1500 ms, peak -8 dBFS"},
+		{"com.example.keepalive", "com.example.keepalive: keepalive beat 2", "com.example.keepalive: keepalive beat 2"},
+		{"com.phone.chat", "com.phone.chat: 2026/12/01 voice", "com.phone.chat: 2026/12/01 voice"},
+		{"com.phone.chat", "com.other: 2026/12/01 04:35:07 voice", "com.other: 2026/12/01 04:35:07 voice"},
+		{"com.example.imgproc", "imgproc bench", "imgproc bench"},
+	} {
+		if got := untimedLogLine(tc.id, tc.line); got != tc.want {
+			t.Errorf("untimedLogLine(%q, %q) = %q, want %q", tc.id, tc.line, got, tc.want)
+		}
+	}
+}
+
 // A wait whose text ends in a number takes the number for its timeout:
 // one too small to wait for anything is the text's own (an emergency
 // number, a sum), and the wait looks for the words before it for a moment

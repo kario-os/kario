@@ -97,6 +97,43 @@ const MaxSamples = 10 * 60 * rate
 // Decode reads a voice message back to 48 kHz mono PCM, without the
 // pre-skip and cut where the last granule position says.
 func Decode(raw []byte) ([]int16, error) {
+	var pcm []int16
+	var err error
+	withRoom(func() { pcm, err = decode(raw) })
+	return pcm, err
+}
+
+// decoderRoom is the stack the decoder runs in. The transpiled decoder
+// (opuscc) hands the addresses of its own locals on as uintptrs, which the
+// runtime does not fix up when it moves a goroutine's stack: a decode
+// during which the stack grows, or the GC shrinks it, loses the samples
+// (a silent message) or trips a libopus assertion (a panic). decode and the
+// decoder's calls take about 16 KB of stack (amd64, every Opus mode).
+const decoderRoom = 64 << 10
+
+// withRoom runs f on a new goroutine below a frame of decoderRoom bytes:
+// the stack grows once, before f, and stays more than a quarter used while
+// f runs, so the GC leaves it alone too.
+func withRoom(f func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		roomFor(f)
+	}()
+	<-done
+}
+
+//go:noinline
+func roomFor(f func()) {
+	var room [decoderRoom]byte
+	f()
+	keep(&room)
+}
+
+//go:noinline
+func keep(*[decoderRoom]byte) {}
+
+func decode(raw []byte) ([]int16, error) {
 	if len(raw) < 4 || string(raw[:4]) != "OggS" {
 		return nil, errors.New("not an Ogg file")
 	}

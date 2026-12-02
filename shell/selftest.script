@@ -5214,6 +5214,9 @@ wait 收到语音（1 秒）
 key up 2
 key enter
 audio media
+# What Hongyan decoded to play is the whole take and not silence: a stream
+# that plays silence passes "audio media".
+app-log com.phone.chat com.phone.chat: voice message: 1500 ms, peak
 snap 33-voice-sent
 
 == 录音：应用离开前台时系统停止录音

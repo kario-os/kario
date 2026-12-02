@@ -499,7 +499,8 @@ var CTSScript string
 //	pkg-build <example> <app-id> <file> [tamper]   sign share/phone/examples/<example> with the
 //	                        development store into <file> in the app's data dir (tamper: then flip a byte)
 //	require-example <example>   skip the case without share/phone/examples/<example> (left out of the build)
-//	app-log <app-id> <prefix>   wait for the app's log line starting so and print it (PHONE-APP-LOG)
+//	app-log <app-id> <prefix>   wait for the app's log line starting so and print it (PHONE-APP-LOG); a Go
+//	                        app's line is also compared without the time its log writes after "<app-id>: "
 //	shell-log <text>        wait for a line of the Shell's log (shell.log in the run directory) holding text and print it
 //	                        (PHONE-SHELL-LOG)
 //	fdstore <app-id> app|keep yes|no [ms]   wait until systemd's fd store for the Shell's service holds the app's
@@ -1694,6 +1695,20 @@ func indent(s string) string {
 		b.WriteString("  | " + l + "\n")
 	}
 	return b.String()
+}
+
+// untimedLogLine is a line of the app's log without the date and time a Go
+// app's log writes after the prefix sdk.New gives it ("<app-id>: ").
+func untimedLogLine(id, line string) string {
+	const stamp = "2006/01/02 15:04:05 "
+	rest, ok := strings.CutPrefix(line, id+": ")
+	if !ok || len(rest) < len(stamp) {
+		return line
+	}
+	if _, err := time.Parse(stamp, rest[:len(stamp)]); err != nil {
+		return line
+	}
+	return id + ": " + rest[len(stamp):]
 }
 
 // lastNum splits a trailing integer argument off, e.g. "<contact name> 3000".
@@ -3072,7 +3087,7 @@ func (r *Runner) step(cmd, arg string) error {
 		if _, ok := r.waitFor(func(string) bool {
 			raw, _ := os.ReadFile(filepath.Join(r.C.cfg.RunDir, filepath.Base(id)+".log"))
 			for _, l := range strings.Split(string(raw), "\n") {
-				if strings.HasPrefix(l, prefix) {
+				if strings.HasPrefix(l, prefix) || strings.HasPrefix(untimedLogLine(id, l), prefix) {
 					found = l
 				}
 			}

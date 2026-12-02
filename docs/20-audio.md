@@ -134,6 +134,8 @@
 
 语音消息用 Opus 编码（VoIP 模式，最高 16 kbit/s，20 ms 一帧，复杂度 5），存成标准的 Ogg Opus 文件（RFC 7845），任何播放器都能打开：每秒约 2 KB，是 48 kHz PCM 的五十分之一（`voice.Encode` / `voice.Decode`，包 `audio/voice`）。编码器是 libopus 用 ccgo 转译成的纯 Go（`github.com/kazzmir/opus-go`，BSD-3），不用 cgo，应用在自己的沙箱里就能编码；单独成包，只有发语音的应用链接它（聊天应用的二进制因此大 1.7 MB）。开发机上 10 秒语音编码 0.26 秒；ffprobe 识别为 48 kHz 单声道 Opus，ffmpeg 解码无误。解码时按 OpusHead 的 pre-skip 去掉编码器的前导延迟、按最后一页的 granule 位置截尾，解出的样本数和录音完全相同，与原信号逐点的相关系数约 0.8。
 
+解码要在一个不搬家的栈上跑：转写的解码器（`opuscc`）把自己局部变量的地址当 `uintptr` 传下去，解码当中 goroutine 的栈长大或被 GC 缩小、整个搬走，解出的样本数就写到了旧栈上，这条消息放出来是静音，或者 libopus 的断言失败（panic，应用退出；[40](40-testing.md) §7 的 opus-go 一条）。2026-12-01 r107 的 QEMU 产品自测里语音消息用例通过了，`audio-check.py` 却只听到 0.1 秒（要 0.6 秒），就是回放解出了静音，录音本身没问题。现在 `voice.Decode` 在自己的 goroutine 上、一个 64 KB 的栈帧下面解码：栈在解码之前长大一次，解码时用着四分之一以上，GC 也不缩它（解码连同解码器的调用约用 16 KB 栈，开发机 amd64，Opus 的各种模式）。单元测试 `TestDecodeWhateverTheStack`：调用方的栈深 0–400 帧，各解一次模拟麦克风的 0.3 秒，旧代码上 12 个深度 libopus 断言失败，改后每次都和录音相关（≥ 0.7）。鸿雁每放一条语音消息记一行日志，`voice message: 1500 ms, peak -8 dBFS`，峰值低于 -60 dBFS 时写 `silent (peak N)`（静音的录音解出来差零几个数）；自测的语音消息用例用 `app-log` 查这一行，放的是静音时用例失败，只靠 `audio media` 查不出来：放静音的流也在「播放」（用 opus-go 每次调用都搬栈的鸿雁试过：`audio media` 过了，`app-log` 失败）。phone-audiod 的 Opus 音乐（`audio/opusfile`、`audio/hifi`）用的是同一个解码器，还没有这样跑，**未做**；arm64 上（QEMU、真机）**未验证**，**未上真机**。
+
 ## 5. 实现
 
 | 部分 | 位置 | 说明 |
@@ -178,7 +180,7 @@
 - **QEMU**：`qemu-selftest.sh` 给每个模拟器加 `-audiodev wav` 和 `-device virtio-sound-pci`，把设备放出的声音录成 WAV（`build/selftest/vm<n>/audio.wav`，脚本分段在几个模拟器里同时跑，[40](40-testing.md) §1）。
 - **分析**：`make yocto-selftest` 跑完后，`audio-check.py` 把几个模拟器的录音一段接一段地算在一起，逐段（46 ms）取主频，认出每段是哪种系统声音，铃声、闹钟、回铃音、语音消息缺一个就失败。
   - 结果：每次 `make yocto-selftest` 都输出 `AUDIO-CHECK: PASS`，和开机自测同时通过。
-  - 语音消息识别到 1.2 秒，只出现在语音消息用例那一段。完整链路是：模拟麦克风 → 共享内存 → 鸿雁 → WAV 文件 → 共享内存 → 混音器 → virtio 声卡 → QEMU 录音。这是录音还录到按 OK 为止时测的；改成定长 1.5 秒（§3.1）以后在 QEMU 里**未验证**。
+  - 语音消息识别到 1.2 秒，只出现在语音消息用例那一段。完整链路是：模拟麦克风 → 共享内存 → 鸿雁 → WAV 文件 → 共享内存 → 混音器 → virtio 声卡 → QEMU 录音。这是录音还录到按 OK 为止时测的；改成定长 1.5 秒（§3.1）以后，2026-12-01 r107 的设备那次听到 5 段、约 1.15 秒，产品那次只有 0.1 秒：回放解出了静音（§4.3）。修好以后在 QEMU 里**未验证**。
   - 模拟麦克风用的是两首示例曲目都不用的频率，并要求至少连续 0.6 秒，否则曲目里的音符会被误认成语音消息。
 
 ![设备放出的声音：每 46 ms 一个点，纵轴是主频](img/qemu-audio-tones.png)

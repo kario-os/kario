@@ -907,6 +907,22 @@ func voiceSecs(frames int) int {
 	return max(1, frames/audio.Rate)
 }
 
+// silentPeak: a decoded message whose loudest sample is below -60 dBFS has
+// no sound in it (Opus gives a silent recording back a few steps off zero).
+const silentPeak = 32768 / 1000
+
+// loudness is a decoded message's peak for the log, or that it is silent.
+func loudness(pcm []int16) string {
+	peak := 0
+	for _, v := range pcm {
+		peak = max(peak, int(v), -int(v))
+	}
+	if peak < silentPeak {
+		return fmt.Sprintf("silent (peak %d)", peak)
+	}
+	return fmt.Sprintf("peak %.0f dBFS", 20*math.Log10(float64(peak)/32768))
+}
+
 func (c *chat) recScreen() ui.Screen {
 	r := c.rec
 	s := ui.Screen{ID: "rec", Title: tr.T("Voice message"), Center: "sendvoice", Right: "cancel", Actions: []ui.Action{
@@ -1056,6 +1072,7 @@ func (c *chat) playVoice(m *message) {
 		c.app.Toast(tr.T("The voice file is not available"))
 		return
 	}
+	log.Printf("voice message: %d ms, %s", len(pcm)*1000/audio.Rate, loudness(pcm))
 	c.app.GoAudio(ui.CapAudioStream, tr.T("Voice message"), func(s *sdk.AudioStream, err error) {
 		if err != nil {
 			c.app.Toast(tr.T("Cannot play: %v", sdk.Reason(err)))
