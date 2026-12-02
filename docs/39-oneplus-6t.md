@@ -296,6 +296,19 @@ Kario 的内核都强制 lockdown（integrity，`phone-lockdown.cfg`；6T 的基
 - 查（整机）：`cat /sys/kernel/security/lockdown` 是 `[integrity]`；`/usr/libexec/phone/module-check.sh` 重新加载一个模块（默认 `nft_masq`）和它依赖的，内核验过签名（没有 `E` 污染），它的副本后面多一个字节（内核找不到签名）就被拒绝（`Operation not permitted`），打出 `PHONE-MODULES: PASS`，模块留成原来的样子；`modinfo -F signer nft_masq` 是 `Kario kernel modules (development)`。QEMU 的开机自测每次先跑它（`make yocto-selftest`）。
 - QEMU 的内核（linux-yocto 6.18）原来既没有模块签名，也没有 lockdown，连 securityfs 都没有（读不出 lockdown 的级别，`module-check.sh` 第一次就因此失败）；`phone-lockdown.cfg` 给所有 Kario 的内核，QEMU 的开机自测现在也在 lockdown 下跑（2026-11-25：`PHONE-MODULES: PASS`，整套自测通过）。
 
+### 8.4 屏幕上是「QUALCOMM CrashDump Mode」
+
+这是引导固件的崩溃转储模式。固件的下载模式开着时复位（panic 后的重启，或内核卡死后硬件看门狗的复位；TrustZone 也可能自己把看门狗的复位当成崩溃），它就停在这里，留着内存等人转储，USB 上是 `05c6:900e`（QUSB_BULK），等高通的工具来读。Kario 什么都不在跑，手机一直停着，直到有人按住电源键。机主用镜像 016 的手机就停在过这里，谁也说不出为什么（那个内核 `CONFIG_PANIC_TIMEOUT=0`，也没有卡死检测）；[41](41-design-gaps.md) §13 的黑屏也是。有了 §14.63 的 kario-bsp 补丁，6T 的内核开机就把下载模式关掉，panic 5 秒后自己重启回 Kario，下一次开机存下内核的日志；那以后这个画面应该只在卡死、一直到硬件看门狗复位时出现，或在旧镜像上（是不是这样见 §14.63，**未上真机**）。出现时：
+
+1. 把整个屏幕拍下来（固件写在上面的几行不在任何文件里）。记下时间、出事前手机在做什么（亮屏还是熄屏、通话、充电、屏幕上的应用），起来以后记下镜像（`cat /usr/share/phone/source.txt`）。
+2. 手边有电脑时 `lsusb | grep 05c6`（应该是 `05c6:900e`），到此为止：不用 MSM 下载工具，也不用 edl 的写入命令（§3.4）。不读内存转储：那要高通的工具和这台手机的引导程序（[41](41-design-gaps.md) §13）。
+3. 重启：拔掉 USB 线，按住电源键直到出现 bootloader 的标志（像出 EDL 那样最多 40 秒，§9.1；不行就电源 + 音量上 20 秒）。别用别的办法断电：ramoops 在内存里。
+4. Kario 起来以后先读这次开机存下的东西，别的都放后面：
+   - 有 phone-lastboot 的镜像（§14.52）：设置 › 关于手机 › 上次重启（连下面那一行一起拍），再 `kario device bugreport`（开发者模式，[27](27-usb-typec.md) §4）：它打出 `last restart:` 和内核的那一行，zip 里的 `restarts/last.txt` 第一行就是它，下面列出崩溃那次启动的文件。或者经 USB 控制台（§7）：`phone-lastboot show; tar czf /tmp/crash.tgz /var/lib/phone/crashes`。
+   - 在它之前的镜像（016 和更早）：systemd-pstore 已经把 pstore 里的东西挪到了 `/var/lib/systemd/pstore`：`ls -lR /var/lib/systemd/pstore; tar czf /tmp/crash.tgz /var/lib/systemd/pstore`。
+   - 两种都要：`journalctl -b -1 -o short-iso > /tmp/journal-1.txt`（崩溃那次启动的日志，写到 userdata 上的那么多）和 `dmesg | grep -i -e ramoops -e pstore > /tmp/ramoops.txt`（这块区域的 ECC 错误说明复位没把它完整留下）。
+5. 带回来：照片、zip 或 `/tmp/crash.tgz`、`/tmp/journal-1.txt`、`/tmp/ramoops.txt`（经 USB 控制台的网络 `scp root@172.16.42.1:/tmp/crash.tgz .`，§7），文本里的序列号照 §8.2 那样遮掉。什么都没存下（上次重启是「断电」，目录是空的）说明结束这个模式的那次复位没保住内存：也记下来，它回答 §14.63 第 4 步。
+
 ## 9. 回到 Android
 
 Kario 只写了 `dtbo_a/b`、`boot_a/b` 和 `userdata`；`system`、`vendor`、`vbmeta` 和各固件分区还是 OxygenOS 的（A/B 布局另写了 `system_a/b`，[43](43-phone-partitions.md) §3.1），但两个槽的不一定是同一个版本：OTA 只写另一个槽，§9.1 那台手机最后跑 OxygenOS 11.1.2.2 的是 b 槽，a 槽是以前的版本。回去的办法，从轻到重：
@@ -1991,7 +2004,7 @@ v() { a=$(c); sleep 10; echo "$((($(c) - a) / 150000)) us CPU a frame"; cat /sys
   6. `kario device bugreport`（开发者模式，[27](27-usb-typec.md) §4），对 zip `unzip -l`。
   7. Shell 卡住、被看门狗重启（[17](17-app-sandbox.md) §5.2 的「Shell 重启」）：没设 PIN 码时在待机界面上 `kill -STOP $(systemctl show -p MainPID --value phone-display)`，等着别按键；屏幕定住约 70 秒（`WatchdogSec=60s`，停下的进程接不了 SIGABRT，再过 `TimeoutAbortSec=10s` 是 SIGKILL）。起来以后看屏幕上的提示；`phone-lastboot show`；`cat /var/lib/phone/shell/shell-restart-told`；`journalctl -b -u phone-display --no-pager | grep -E 'atchdog|phone-lastboot|restart:'`。然后 `systemctl restart phone-display`（正常停下）再看一次。设好锁屏 PIN 码后再做一遍 `kill -STOP`。
 - 应该：第 1 步「正常」，`last restart: normal`，pstore 是空的（phone-lastboot 清的），上一次的 `console-ramoops-0` 存在它那个目录里，看门狗是 `qcom_wdt`、`bootstatus` 是 0；第 2 步「内核崩溃」，下面一行「Kernel panic - not syncing: sysrq triggered crash」，有一个带这一行的 `dmesg-ramoops-*`，旁边是崩溃那次的 `console-ramoops-0`，journal 里有 `ended: panic`；第 3 步「正常」，带 panic 的文件还是一个（没再存一遍）；第 4 步长按复位保住了内存就是「复位（没有正常关机）」、下面一行「原因不明」，没保住就是「断电」、下面一行「或者一次没保住内存的复位」（这也回答了 §8.2 留下的问题：这种复位会不会清掉 ramoops），都不是「看门狗复位」；第 5 步「看门狗复位」，`last restart: watchdog (reset by qcom_wdt)`，`bootstatus` 是 32；第 6 步列出 `restarts/boot.json` 和存下的各次启动的文件（第 7 步以后还有 `restarts/shell.json`）；第 7 步开机动画以后待机界面上出现一次「系统界面刚才没有响应，已经重新启动」，没有锁屏，`phone-lastboot show` 多一行 `shell stopped: watchdog (killed KILL)` 和这次的 boot id，journal 里有 `phone-lastboot: the Shell stopped: watchdog` 和 Shell 的 `restart: systemd restarted the Shell`，`systemctl restart` 以后没有提示、`shell.json` 不变；设了 PIN 码时锁屏上出现同一条提示。
-- 改不改：第 7 步没有提示：journal 里没有 `phone-lastboot` 那一行是 `ExecStopPost` 没跑（`systemctl cat phone-display` 看镜像里有没有它）；有 `not kept within 1s` 是存储那一秒没回应，记下当时在写什么；记下了却没说，看 Shell 的那一行和 `shell-restart-told`。屏幕定住远超 70 秒：systemd 的看门狗没起作用，记下 `systemctl show phone-display -p WatchdogUSec -p Result`。第 2 步 5 秒后没重启（一直定着，或进了 fastboot、崩溃转储模式）：bootloader 或 TrustZone 对 panic 的复位另有处理；记下屏幕上是什么，按住电源键，要是这时上次重启说「断电」，6T 上的 panic 会丢掉 ramoops：接下来在 kario-bsp 里查复位那条路（`qcom_scm` 的下载模式、命令行的 `reboot=warm`）。第 2 步手机自己重启了却是「断电」：复位丢了那块区域：`dmesg | grep -i ramoops`（找到区域没有、ECC）和 §8.2 见过的 ECC 错误。第 1 步或第 4 步读出「看门狗复位」、`bootstatus` 是 32：6T 上 `WDT_STS` 在不是看门狗的复位以后也是 1，`qcom_wdt` 的话不能信：记下来，`hal/lastboot` 就得在这块板子上不认它。第 5 步没复位：`cat /sys/class/watchdog/watchdog0/state` 看它开着没有；进了崩溃转储模式（USB 上是 `05c6:900e`，[41](41-design-gaps.md) 里见过）：TrustZone 把看门狗当崩溃处理，按住电源键起来再看上次重启。第 5 步复位了却是「复位（没有正常关机）」或「断电」、`bootstatus` 是 0：复位途中 `WDT_STS` 被清了，6T 上看门狗的复位认不出来，照样记下。
+- 改不改：第 7 步没有提示：journal 里没有 `phone-lastboot` 那一行是 `ExecStopPost` 没跑（`systemctl cat phone-display` 看镜像里有没有它）；有 `not kept within 1s` 是存储那一秒没回应，记下当时在写什么；记下了却没说，看 Shell 的那一行和 `shell-restart-told`。屏幕定住远超 70 秒：systemd 的看门狗没起作用，记下 `systemctl show phone-display -p WatchdogUSec -p Result`。第 2 步 5 秒后没重启（一直定着，或进了 fastboot、崩溃转储模式）：bootloader 或 TrustZone 对 panic 的复位另有处理；记下屏幕上是什么（§8.4），按住电源键，要是这时上次重启说「断电」，6T 上的 panic 会丢掉 ramoops：接下来在 kario-bsp 里查复位那条路：先是下载模式（§14.63：kario-bsp 给出它的寄存器以后开机就关），再是命令行的 `reboot=warm`。第 2 步手机自己重启了却是「断电」：复位丢了那块区域：`dmesg | grep -i ramoops`（找到区域没有、ECC）和 §8.2 见过的 ECC 错误。第 1 步或第 4 步读出「看门狗复位」、`bootstatus` 是 32：6T 上 `WDT_STS` 在不是看门狗的复位以后也是 1，`qcom_wdt` 的话不能信：记下来，`hal/lastboot` 就得在这块板子上不认它。第 5 步没复位：`cat /sys/class/watchdog/watchdog0/state` 看它开着没有；进了崩溃转储模式（USB 上是 `05c6:900e`，[41](41-design-gaps.md) 里见过）：TrustZone 把看门狗当崩溃处理，按住电源键起来再看上次重启。第 5 步复位了却是「复位（没有正常关机）」或「断电」、`bootstatus` 是 0：复位途中 `WDT_STS` 被清了，6T 上看门狗的复位认不出来，照样记下。
 - 记到：本节（日期、镜像、每步看到什么）；[17](17-app-sandbox.md) §5.2 的「**未上真机**」换成结果；中文和英文一起改。
 - 不要：在系统更新安装时、或者有在乎的东西正在写的时候做第 2 步（panic 马上停住内核，所以先 `sync`）。
 
@@ -2239,6 +2252,21 @@ panic 以后 ramoops 存下记录，5 秒后热重启（`CONFIG_PANIC_TIMEOUT=5`
 - 改不改：第 1 步 `softlockup_panic` 是 0、journal 说 `no pstore backend`：ramoops 没起来，照 §14.52 查 `dmesg | grep -i ramoops`。第 4、5 步过了一分钟手机还停着：检测没起作用（第 1 步的 `nmi_watchdog`、`watchdog`）或 panic 以后没复位（同 §14.52 第 2 步的改不改），按住电源键，看上次重启说什么。自己重启了却是「断电」：复位丢了 ramoops（§14.52）。是「看门狗复位」但下面一行是 `Kernel panic - not syncing: softlockup: hung tasks`：panic 的记录（Nura 的 `CONFIG_PSTORE_DEFAULT_KMSG_BYTES=10240`，只留日志的最后 10 KiB）和控制台里都没有检测器那一行，把 `ls -l /var/lib/phone/crashes/*/` 和那次的 `dmesg-ramoops-*` 交给机主。第 2 步每个核少得远不止 15 次，或者亮屏时整机的电流明显不同：记下数字。
 - 记到：本节（日期、镜像、每步看到什么和数字）；[17](17-app-sandbox.md) §5.2、[40](40-testing.md) §13、[28](28-battery.md) §7 的「**未上真机**」换成结果；中文和英文一起改。
 - 不要：通话中、系统更新安装时、自测跑着的时候做第 4、5 步（先 `sync`）；第 3 步以后留着 20 秒的 `hung_task_timeout_secs`。
+
+### 14.63 开机关掉崩溃转储模式：panic 后重启回 Kario（整机；**未上真机**）
+
+做了什么：kario-bsp 给 linux-sdm845 的补丁 `0003-arm64-dts-qcom-sdm845-Describe-the-download-mode-register.patch` 在设备树里写上 sdm845 在 `0x1fc0000` 的 TCSR 块，把其中的 `TCSR_BOOT_MISC_DETECT`（`0x1fd3000`，一加给 6 和 6T 的厂商内核里叫 `tcsr-boot-misc-detect`）设成 scm 节点的 `qcom,dload-mode`。`qcom_scm` 在 probe 时把固件的下载模式写到那里，`qcom_scm.download_mode=` 不要求就是关，正常关机时再写一次关；没有寄存器时（sdm845 的设备树原来没有，这个 TrustZone 有没有旧的 SCM 调用不知道）它什么也写不了，固件开着的下载模式就一直开着，panic 后的重启或看门狗的复位都可能停在崩溃转储模式（§8.4）。默认关的理由：手机得自己回来（闹钟、来电）；我们要读的是内核自己的日志，ramoops 在热重启后还留着；转储模式留下的整块内存要高通的工具、这台手机的引导程序和对得上的 vmlinux，这里没人用。要转储时 root 用 `echo full > /sys/module/qcom_scm/parameters/download_mode` 打开，到下一次正常重启为止。耗电：开机时进一次 TrustZone，之后什么都没有。内核其余的部分：`CONFIG_PANIC_TIMEOUT=5`（§14.52）；没有卡死检测（kario-bsp 另一项改动）时卡死不会 panic，30 秒后由硬件看门狗复位（第 5 步）。kario-bsp 的 `tests/dload-test.py` 对着那个 tag 的 `sdm845.dtsi` 查这个寄存器，给了 Linux 源码树时用那个 tag 的 `dtc` 编出 6T 的设备树（2026-12-01：属性和块都在里面，没有新警告；kario-bsp 的 `make test` 通过）。6T 的内核本身没编。
+
+- 跑（kario-bsp 固定的版本里有这个补丁的镜像；`ssh root@172.16.42.1`）：
+  1. `cat /sys/module/qcom_scm/parameters/download_mode; dmesg | grep -i -e 'download mode' -e qcom_scm`。
+  2. panic：`sync; echo c > /proc/sysrq-trigger`，看着屏幕。
+  3. 起来以后：设置 › 关于手机 › 上次重启；`phone-lastboot show`。
+  4. 要转储：`echo full > /sys/module/qcom_scm/parameters/download_mode; sync; echo c > /proc/sysrq-trigger`，看着屏幕；然后照 §8.4 的第 1–4 步。
+  5. 下载模式关着时看门狗的复位：§14.52 第 5 步，看着屏幕。
+- 应该：第 1 步 `off`，没有 `failed to set download mode`；第 2 步定住约 5 秒后自己重启，回到 Kario，不是 CrashDump 画面；第 3 步「内核崩溃」，下面一行「Kernel panic - not syncing: sysrq triggered crash」；第 4 步出现 CrashDump 画面（固件读的就是这个寄存器），按住电源键以后要么是「内核崩溃」和同一行（用电源键离开转储模式保住了内存），要么是「断电」（没保住：那么停在转储模式的崩溃给下一次开机什么也留不下，只有照片）；第 5 步约 30 秒后重启回 Kario，上次重启是「看门狗复位」或「复位（没有正常关机）」（什么时候是哪个见 §14.52）。
+- 改不改：第 1 步有 `failed to set download mode: <错误>`：TrustZone 不让经 SCM 读写这个寄存器，内核没有别的路，这个补丁在这个固件上没用；记下错误。第 1 步对、第 2 步却进了 CrashDump 画面：固件不是看这个寄存器决定的，或者它自己又把模式打开了；第 4 步能分清（那里也没有画面：不是这个寄存器）。第 2 步重启了、第 5 步却进了 CrashDump 画面：TrustZone 自己把看门狗的复位当成崩溃（它的调试镜像；下载模式关着时 `qcom_scm` 在 probe 时请它关掉，回答不记日志）：那么检测器抓不到的卡死还是停在那里，测试的人照 §8.4 做。
+- 记在：这一节和 §8.4（日期、镜像、照片上是什么）；结果替换 [17](17-app-sandbox.md) §5.2 里的「**未上真机**」；中英文一起改。
+- 不要：在装更新或在写重要东西时做第 2、4 步；第 4 步以后把转储模式开着日常用（正常重启一次就关了）。
 
 ## 15. A/B 布局：上手机之前要查的
 

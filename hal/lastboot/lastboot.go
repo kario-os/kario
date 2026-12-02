@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -473,4 +474,60 @@ func prune(dir string, logf func(string, ...any)) {
 			logf("pstore: %v", err)
 		}
 	}
+}
+
+// Headline is the line a restart is told by: the kernel's own where it
+// left one (a panic's, a lockup detector's), else the reason in words.
+func (r Restart) Headline() string {
+	switch {
+	case r.Summary != "":
+		return r.Summary
+	case r.Reason == Normal:
+		return "shut down as it should"
+	case r.Reason == Panic:
+		return "a kernel panic"
+	case r.Reason == Watchdog && r.Watchdog != "":
+		return "reset by the watchdog " + r.Watchdog
+	case r.Reason == Watchdog:
+		return "a watchdog's reset"
+	case r.Reason == Reset:
+		return "reset without a shutdown, cause unknown: the power key held, or a watchdog that left no record"
+	case r.Reason == PowerLoss:
+		return "a power loss, or a reset that did not keep the memory"
+	}
+	return r.Reason
+}
+
+// Text tells a bug report's reader how the boot before rec's ended:
+// Headline first, then that boot and what pstore kept of it, a panic's
+// record first, by the names the files have under dir (where the report
+// puts Dir's boots) and where they are on the phone (under stateDir).
+func Text(rec Record, dir, stateDir string) string {
+	last := rec.Last
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n\nhow the boot before ended: %s", last.Headline(), last.Reason)
+	if last.Watchdog != "" {
+		fmt.Fprintf(&b, " (reset by %s)", last.Watchdog)
+	}
+	fmt.Fprintf(&b, "\nthat boot: %s\nread at the start of boot %s, %s\n", cmp.Or(last.Boot, "not recorded"), rec.Boot, last.Found.Format(time.RFC3339))
+	if len(last.Files) == 0 {
+		b.WriteString("pstore kept nothing of it\n")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "what pstore kept of it (on the phone in %s):\n", filepath.Join(stateDir, Dir, last.Dir))
+	files := slices.Clone(last.Files)
+	rank := func(n string) int {
+		switch {
+		case strings.HasPrefix(n, "dmesg-"):
+			return 0
+		case strings.HasPrefix(n, "console-"):
+			return 1
+		}
+		return 2
+	}
+	slices.SortStableFunc(files, func(a, b string) int { return cmp.Compare(rank(a), rank(b)) })
+	for _, f := range files {
+		fmt.Fprintf(&b, "  %s\n", path.Join(dir, last.Dir, f))
+	}
+	return b.String()
 }

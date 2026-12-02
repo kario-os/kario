@@ -792,6 +792,9 @@ func TestDevBugreport(t *testing.T) {
 	if err != nil || !strings.Contains(note, "private data left out") {
 		t.Fatalf("bugreport: %v %q", err, note)
 	}
+	if !strings.Contains(note, "\nlast restart: Kernel panic - not syncing: sysrq triggered crash (restarts/last.txt)") {
+		t.Errorf("the note names no last restart: %q", note)
+	}
 	z, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
 		t.Fatal(err)
@@ -807,10 +810,14 @@ func TestDevBugreport(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"README.txt", "about.json", "sku.json", "apps.txt", "crashes.json", "reports.json", "shell.log", "renderer.log", "dmesg.txt", "rauc.txt", "services/mediad.log",
-		"power/power.jsonl", "power/report.txt", "restarts/boot.json", "restarts/shell.json", "restarts/b1/dmesg-ramoops-0", "restarts/b1/restart.json"} {
+		"power/power.jsonl", "power/report.txt", "restarts/last.txt", "restarts/boot.json", "restarts/shell.json", "restarts/b1/dmesg-ramoops-0", "restarts/b1/restart.json"} {
 		if _, ok := files[name]; !ok {
 			t.Errorf("no %s in %v", name, slices.Sorted(maps.Keys(files)))
 		}
+	}
+	if last := files["restarts/last.txt"]; !strings.HasPrefix(last, "Kernel panic - not syncing: sysrq triggered crash\n") ||
+		!strings.Contains(last, "\n  restarts/b1/dmesg-ramoops-0\n") {
+		t.Errorf("restarts/last.txt:\n%s", last)
 	}
 	if !strings.Contains(files["power/report.txt"], "Suspends: 1 ") || !strings.Contains(files["power/report.txt"], "90 % to 89 %") {
 		t.Errorf("power/report.txt:\n%s", files["power/report.txt"])

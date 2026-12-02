@@ -427,6 +427,49 @@ func TestPstoreKeptWhenTheStoreFails(t *testing.T) {
 	}
 }
 
+// A bug report's reader sees the kernel's line first, then which kept
+// files are the boot's, the panic's record before its console.
+func TestText(t *testing.T) {
+	ph := newPhone(t)
+	ph.boot("b1", nil)
+	r := ph.boot("b2", map[string]string{"console-ramoops-0": consoleLog, "dmesg-ramoops-0": panicDump, "pmsg-ramoops-0": "x"})
+	want := "Kernel panic - not syncing: sysrq triggered crash\n\n" +
+		"how the boot before ended: panic\n" +
+		"that boot: b1\n" +
+		"read at the start of boot b2, 2026-11-30T08:02:00Z\n" +
+		"what pstore kept of it (on the phone in /var/lib/phone/crashes/b1):\n" +
+		"  restarts/b1/dmesg-ramoops-0\n" +
+		"  restarts/b1/console-ramoops-0\n" +
+		"  restarts/b1/pmsg-ramoops-0\n"
+	if got := Text(r, "restarts/", "/var/lib/phone"); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	ph.watchdog("watchdog0", "qcom_wdt", unix.WDIOF_CARDRESET)
+	r = ph.boot("b3", nil)
+	if got := Text(r, "restarts/", "/var/lib/phone"); !strings.HasPrefix(got, "reset by the watchdog qcom_wdt\n\nhow the boot before ended: watchdog (reset by qcom_wdt)\nthat boot: b2\n") ||
+		!strings.HasSuffix(got, "pstore kept nothing of it\n") {
+		t.Fatalf("after the watchdog:\n%s", got)
+	}
+}
+
+func TestHeadline(t *testing.T) {
+	for _, c := range []struct {
+		r    Restart
+		want string
+	}{
+		{Restart{Reason: Watchdog, Summary: "Kernel panic - not syncing: softlockup: hung tasks"}, "Kernel panic - not syncing: softlockup: hung tasks"},
+		{Restart{Reason: Panic}, "a kernel panic"},
+		{Restart{Reason: Watchdog}, "a watchdog's reset"},
+		{Restart{Reason: Reset}, "reset without a shutdown, cause unknown: the power key held, or a watchdog that left no record"},
+		{Restart{Reason: PowerLoss}, "a power loss, or a reset that did not keep the memory"},
+		{Restart{Reason: Normal}, "shut down as it should"},
+	} {
+		if got := c.r.Headline(); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.r, got, c.want)
+		}
+	}
+}
+
 func TestOldBootsPruned(t *testing.T) {
 	ph := newPhone(t)
 	ph.boot("b0", nil)

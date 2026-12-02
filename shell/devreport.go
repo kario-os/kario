@@ -32,6 +32,10 @@ const (
 	// devReportFileMax: a log longer than this goes in by its end.
 	devReportFileMax = 4 << 20
 	devReportCmdWait = 15 * time.Second
+	// devReportRestarts is where the zip keeps the crash store's kernel
+	// part (hal/lastboot), devReportLastRestart the summary in it.
+	devReportRestarts    = "restarts/"
+	devReportLastRestart = "last.txt"
 )
 
 const devReportReadme = `Kario bug report (kario device bugreport)
@@ -58,13 +62,15 @@ What is in it:
                   tables (report.txt, phone-powerlog report): the battery,
                   sleep, wake-up sources, interrupts, the services' and
                   apps' CPU time, on a phone that sleeps
-  restarts/       how the boot before this one ended (boot.json: normal, a
-                  kernel panic, a watchdog's reset, a reset of unknown
-                  cause or a power loss), the Shell's last stops systemd
-                  restarted it after (shell.json: its watchdog, a crash)
-                  and, by boot id, what the kernel's pstore kept of the
-                  last boots: their kernel console and a panic's or
-                  oops's log, on a device
+  restarts/       how the boot before this one ended (last.txt: the
+                  kernel's own line first where it left one, a panic's or
+                  a lockup detector's, then which files here are that
+                  boot's; boot.json: normal, a kernel panic, a watchdog's
+                  reset, a reset of unknown cause or a power loss), the
+                  Shell's last stops systemd restarted it after
+                  (shell.json: its watchdog, a crash) and, by boot id,
+                  what the kernel's pstore kept of the last boots: their
+                  kernel console and a panic's or oops's log, on a device
 
 What is left out, and stays on the phone:
   - message contents (SMS, MMS, chats), the call log, contacts, calendars
@@ -228,15 +234,18 @@ func (r devReport) build() ([]byte, error) {
 	}
 	if r.stateDir != "" {
 		dir := filepath.Join(r.stateDir, lastboot.Dir)
+		if rec, ok := lastboot.Read(r.stateDir); ok {
+			files = append(files, zipFile{devReportRestarts + devReportLastRestart, []byte(lastboot.Text(rec, devReportRestarts, r.stateDir))})
+		}
 		for _, name := range []string{lastboot.File, lastboot.ShellFile} {
 			if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
-				files = append(files, zipFile{"restarts/" + name, fileEnd(filepath.Join(dir, name))})
+				files = append(files, zipFile{devReportRestarts + name, fileEnd(filepath.Join(dir, name))})
 			}
 		}
 		for _, boot := range lastboot.Kept(r.stateDir) {
 			paths, _ := filepath.Glob(filepath.Join(dir, boot, "*"))
 			for _, p := range paths {
-				files = append(files, zipFile{"restarts/" + boot + "/" + filepath.Base(p), fileEnd(p)})
+				files = append(files, zipFile{devReportRestarts + boot + "/" + filepath.Base(p), fileEnd(p)})
 			}
 		}
 	}
@@ -270,7 +279,13 @@ func (c *Core) devBugreport(conn net.Conn, req devctl.Request) {
 		return
 	}
 	c.Post(func() { c.log.Printf("dev link: bug report for the computer (%d bytes)", len(raw)) })
-	if devctl.WriteReply(conn, devctl.Reply{OK: true, Size: int64(len(raw)), Note: "private data left out: see README.txt in the zip"}) == nil {
+	note := "private data left out: see README.txt in the zip"
+	if r.stateDir != "" {
+		if rec, ok := lastboot.Read(r.stateDir); ok && rec.Last.Reason != lastboot.Normal {
+			note += "\nlast restart: " + rec.Last.Headline() + " (" + devReportRestarts + devReportLastRestart + ")"
+		}
+	}
+	if devctl.WriteReply(conn, devctl.Reply{OK: true, Size: int64(len(raw)), Note: note}) == nil {
 		_, _ = conn.Write(raw)
 	}
 }
