@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
 use base64::Engine as _;
@@ -825,7 +826,7 @@ impl Glyph {
     }
 }
 
-fn coverage(og: &ab_glyph::OutlinedGlyph) -> Vec<u8> {
+pub(crate) fn coverage(og: &ab_glyph::OutlinedGlyph) -> Vec<u8> {
     let bb = og.px_bounds();
     let w = bb.width() as usize;
     let mut out = vec![0u8; w * bb.height() as usize];
@@ -842,9 +843,10 @@ const COVERAGE_BYTES: usize = 1 << 20;
 
 #[derive(Default)]
 struct Coverages {
-    at: HashMap<GlyphKey, Rc<Vec<u8>>>,
+    at: HashMap<GlyphKey, Arc<[u8]>>,
     bytes: usize,
     hits: u64,
+    ahead: u64,
     misses: u64,
 }
 
@@ -852,9 +854,11 @@ thread_local! {
     static COVERAGES: RefCell<Coverages> = RefCell::new(Coverages::default());
 }
 
-/// Glyph og's coverage, rasterized the first time its key is drawn; a
-/// coverage of another size than og's (its key the same) is not used.
-fn kept_coverage(key: GlyphKey, og: &ab_glyph::OutlinedGlyph) -> Rc<Vec<u8>> {
+/// Glyph og's coverage, rasterized the first time its key is drawn (or
+/// taken from the warm-up's store, warm.rs); a coverage of another size
+/// than og's (its key the same) is not used. A Han character's font
+/// (learn) tells the warm-up where the glyph was newly drawn.
+fn kept_coverage(key: GlyphKey, og: &ab_glyph::OutlinedGlyph, learn: Option<&'static FontRef<'static>>) -> Arc<[u8]> {
     let bb = og.px_bounds();
     let n = bb.width() as usize * bb.height() as usize;
     COVERAGES.with(|c| {
@@ -863,12 +867,23 @@ fn kept_coverage(key: GlyphKey, og: &ab_glyph::OutlinedGlyph) -> Rc<Vec<u8>> {
             c.hits += 1;
             return v;
         }
-        c.misses += 1;
+        if let Some(f) = learn {
+            crate::warm::drawn(f, key, og.glyph());
+        }
+        let v = match crate::warm::GATE.coverage(&key).filter(|v| v.len() == n) {
+            Some(v) => {
+                c.ahead += 1;
+                v
+            }
+            None => {
+                c.misses += 1;
+                Arc::from(coverage(og))
+            }
+        };
         if c.bytes + n > COVERAGE_BYTES {
             c.at.clear();
             c.bytes = 0;
         }
-        let v = Rc::new(coverage(og));
         c.bytes += n;
         if let Some(old) = c.at.insert(key, v.clone()) {
             c.bytes -= old.len();
@@ -877,12 +892,13 @@ fn kept_coverage(key: GlyphKey, og: &ab_glyph::OutlinedGlyph) -> Rc<Vec<u8>> {
     })
 }
 
-/// Glyphs drawn on the CPU from kept coverage, and rasterized, so far
-/// (this thread).
-pub fn coverage_counts() -> (u64, u64) {
+/// Glyphs drawn on the CPU from kept coverage, from the warm-up's
+/// (each the first time since the kept coverage last went), and
+/// rasterized, so far (this thread).
+pub fn coverage_counts() -> (u64, u64, u64) {
     COVERAGES.with(|c| {
         let c = c.borrow();
-        (c.hits, c.misses)
+        (c.hits, c.ahead, c.misses)
     })
 }
 
@@ -962,7 +978,7 @@ fn draw_text(mut to: Option<(&mut Pixmap, Option<IRect>, i32)>, fonts: &'static 
                         None if caching() => {
                             let key = (f as *const FontRef as usize, id.0, px.x.to_bits(), px.y.to_bits(), pen.fract().to_bits(), base.fract().to_bits());
                             let w = bb.width() as usize;
-                            let cov = kept_coverage(key, &og);
+                            let cov = kept_coverage(key, &og, crate::warm::han(ch).then_some(f));
                             for (i, &a) in cov.iter().enumerate() {
                                 blend_byte(pm, bx + (i % w) as i32, by + (i / w) as i32, c, a as u32);
                             }
@@ -1363,8 +1379,13 @@ fn outline_glyph(f: &FontRef<'static>, g: ab_glyph::Glyph) -> Option<ab_glyph::O
         o.insert(key, out.clone());
         out
     })?;
+    Some(outlined(f, g, outline))
+}
+
+/// Glyph g of font f laid on as text draws it, from its outline.
+pub(crate) fn outlined(f: &FontRef<'static>, g: ab_glyph::Glyph, outline: ab_glyph::Outline) -> ab_glyph::OutlinedGlyph {
     let scale = f.as_scaled(g.scale).scale_factor();
-    Some(ab_glyph::OutlinedGlyph::new(g, outline, scale))
+    ab_glyph::OutlinedGlyph::new(g, outline, scale)
 }
 
 /// A list recorded over the storage of an older one (layers.rs keeps the
@@ -2106,13 +2127,13 @@ mod tests {
         }
         // CACHING may be off a while for another test: asked directly.
         let keep = |pass: u32| {
-            let (hits, misses) = coverage_counts();
+            let (hits, _, misses) = coverage_counts();
             for &(s, size, face, x, y, text) in &draws {
                 for g in glyphs(fonts, s, sc(face), size, x, y, text, 0) {
-                    assert!(*kept_coverage(g.key, &g.og) == g.coverage(), "pass {pass}: {:?}", g.key);
+                    assert!(*kept_coverage(g.key, &g.og, None) == g.coverage(), "pass {pass}: {:?}", g.key);
                 }
             }
-            let (hits2, misses2) = coverage_counts();
+            let (hits2, _, misses2) = coverage_counts();
             (hits2 - hits, misses2 - misses)
         };
         keep(1);
@@ -2286,7 +2307,7 @@ mod tests {
         };
         for keep in [false, true] {
             CACHING.store(keep, Ordering::Relaxed);
-            let (h0, m0) = coverage_counts();
+            let (h0, _, m0) = coverage_counts();
             let mut best = f64::MAX;
             for _ in 0..5 {
                 let t = std::time::Instant::now();
@@ -2295,7 +2316,7 @@ mod tests {
                 }
                 best = best.min(t.elapsed().as_secs_f64() * 1000.0 / 20.0);
             }
-            let (h1, m1) = coverage_counts();
+            let (h1, _, m1) = coverage_counts();
             println!("text_bench: kept coverage {keep}: {best:.3} ms a screen; {} glyphs from kept coverage, {} rasterized", h1 - h0, m1 - m0);
         }
         CACHING.store(true, Ordering::Relaxed);

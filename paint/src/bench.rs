@@ -353,9 +353,9 @@ pub fn run(path: &str, spec: &str) -> Result<(), String> {
     row("now: % of a screen painted in the body", bands);
     row("now: ops compared beyond their place", new.iter().map(|s| s.compared as f32).collect());
     println!("every step ends on the same picture all three ways");
-    let (kept, rasterized) = canvas::coverage_counts();
+    let (kept, from_warm, rasterized) = canvas::coverage_counts();
     let (ahead, parsed) = canvas::outline_counts();
-    println!("cpu text: {kept} glyphs drawn from kept coverage, {rasterized} rasterized, in {ROUNDS} runs of each way that keeps; outlines: {ahead} from the warm-up's, {parsed} parsed");
+    println!("cpu text: {kept} glyphs drawn from kept coverage, {from_warm} from the warm-up's, {rasterized} rasterized, in {ROUNDS} runs of each way that keeps; outlines: {ahead} from the warm-up's, {parsed} parsed");
     let mut g = match Gpu::headless(dims.0, dims.1) {
         Ok(g) => g,
         Err(e) => {

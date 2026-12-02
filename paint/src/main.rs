@@ -1267,8 +1267,8 @@ impl Renderer {
         ]
     }
 
-    /// The Shell's memory level ("memory"): short of it, the warm-up's
-    /// outlines go (and it waits until memory is fine again), with what
+    /// The Shell's memory level ("memory"): short of it, the glyphs the
+    /// warm-up made go (and it waits until memory is fine again), with what
     /// the caches redraw cheaply, and the heap's free pages go back.
     fn memory(&mut self, level: &str) {
         let tight = matches!(level, "tight" | "low");
@@ -1723,9 +1723,7 @@ impl Renderer {
             _ => None,
         };
         if !still && (run.is_some() || paint::animating(&self.state)) {
-            if let Some(m) = self.pace.motion(true) {
-                (self.out)(&m);
-            }
+            self.motion(true);
         }
         let Some(d) = self.display.as_mut() else { return };
         let t1 = Instant::now();
@@ -1967,9 +1965,7 @@ impl Renderer {
         let animates = self.state.now.is_some() && paint::animating(&self.state) && self.pull.is_none();
         let moves = self.lit && self.display.is_some() && (self.run.is_some() || animates || self.drag_moving());
         self.trace.moving(self.run.is_some());
-        if let Some(m) = self.pace.motion(moves) {
-            (self.out)(&m);
-        }
+        self.motion(moves);
         if !moves {
             self.due_at = None;
             self.trace.end();
@@ -1977,6 +1973,17 @@ impl Renderer {
         }
         let period = self.pace.step();
         self.due_at = Some(Instant::now() + if shown { period.saturating_sub(self.cost + STEP_LEAD) } else { period });
+    }
+
+    /// Motion began or settled: the Shell is told (pace.rs); the warm-up
+    /// waits while something moves.
+    fn motion(&mut self, on: bool) {
+        if let Some(m) = self.pace.motion(on) {
+            if self.warms {
+                warm::GATE.moving(on);
+            }
+            (self.out)(&m);
+        }
     }
 
     /// A snapshot: the settled picture, as the protocol asks.
@@ -2772,6 +2779,30 @@ mod tests {
         }
         r.handle(Event::Line(r#"{"t":"memory","level":"fine"}"#.into()));
         assert!(!warm::tests::tight(), "memory fine: the warm-up still waits");
+        warm::tests::defaults();
+    }
+
+    // The renderer tells the Shell when it begins and ends animating, and
+    // the warm-up with it: it makes nothing while something moves (the
+    // Shell boosts the CPU meanwhile, 37-motion.md §2.14); a renderer
+    // without the warm-up tells only the Shell.
+    #[test]
+    fn motion_holds_the_warm_up() {
+        let _one = warm::tests::one();
+        let Some(fonts) = fonts() else {
+            eprintln!("no fonts: skipped");
+            return;
+        };
+        warm::tests::defaults();
+        let mut r = headless(fonts);
+        r.motion(true);
+        assert!(!warm::tests::moving(), "no warm-up, but it waits");
+        r.motion(false);
+        r.warms = true;
+        r.motion(true);
+        assert!(warm::tests::moving(), "it does not wait while something moves");
+        r.motion(false);
+        assert!(!warm::tests::moving(), "settled, it still waits");
         warm::tests::defaults();
     }
 

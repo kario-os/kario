@@ -2184,18 +2184,19 @@ systemctl daemon-reload && systemctl restart phone-display
 - 记到：本节（日期、镜像、频段、每步的数）；[28](28-battery.md) §3 那一段的「**未上真机**」；中文和英文一起改。
 - 不要：贴 Wi-Fi 的名字、地址、设备号；插着线做第 3 步（插着线手机不睡）。
 
-### 14.60 开机后预先做好字形轮廓（渲染器；**未上真机**）
+### 14.60 开机后预先做好字形：轮廓和覆盖率（渲染器；**未上真机**）
 
-做了什么见 [37](37-motion.md) §2.14：开机后画面板的 phone-paint 在一个 `SCHED_IDLE` 线程上一次一个字形地做界面的字和 GB2312 一级字库其余的字的轮廓，只在面板亮着、内存不紧、1 秒没有输入时做；最多占内存的 1/128（6T 上 12 MB，整张表 10.3 MB）；Shell 的 `memory` 消息让它放掉。开发机上它花 28–32 ms 的 CPU，让 1080×2340 上一页约 200 个新字形第一次画快 1.3 ms；6T 上整项**未上真机**。
+做了什么见 [37](37-motion.md) §2.14：开机后画面板的 phone-paint 在一个 `SCHED_IDLE`、`uclamp_max` 为 0 的线程上一次一个字形地做界面的字和 GB2312 一级字库其余的字的轮廓，再在画图线程学到的最常见的位置上把界面最常用的 256 个字栅格化（2026-12-01）；只在面板亮着、屏上没在动、内存不紧、1 秒没有输入时做；轮廓和覆盖率一共最多占内存的 1/128（6T 上 12 MB）；Shell 的 `memory` 消息让它放掉。开发机上轮廓花 24–32 ms 的 CPU，1080×2340 上的覆盖率再花约 70 ms（放得下的 6.9 MB）；一页约 200 个新字形第一次画，只有轮廓时快 1.1–1.5 ms，字的覆盖率也做好了快 5.9–6.1 ms；6T 上整项**未上真机**，`uclamp_max` 真设上**未验证**。
 
 - 跑（整机，这棵树合并这项以后构建的镜像；`ssh root@172.16.42.1`）：
-  1. 开机，停在待机屏 10 秒，然后：`pid=$(pidof phone-paint); for t in /proc/$pid/task/*; do echo $(cat $t/comm) $(cat $t/sched 2>/dev/null | grep -E '^policy' ) $(awk '{print $14+$15}' $t/stat); done`（线程 `paint-warm`、它的调度策略和 CPU 的 tick 数）。
+  1. 开机，停在待机屏 10 秒，然后：`pid=$(pidof phone-paint); for t in /proc/$pid/task/*; do echo $(cat $t/comm) $(cat $t/sched 2>/dev/null | grep -E '^policy' ) $(awk '{print $14+$15}' $t/stat); done`（线程 `paint-warm`、它的调度策略和 CPU 的 tick 数）；再 `w=$(grep -l paint-warm /proc/$pid/task/*/comm | cut -d/ -f5); grep -i uclamp /proc/$pid/task/$w/sched; journalctl -b -u phone-display | grep 'without uclamp_max'`。
   2. `phone-shell --dump`（§8.1），然后看 `/run/phone/paint-stats.json` 里 `memory` 的 `warm`、`outlines` 和 `rss_anon`。
   3. 同一个镜像，在 `phone-display.service` 的环境里加 `PHONE_PAINT_WARM=0`（`systemctl edit phone-display`），重启，再做第 2 步；做完删掉。
-  4. 两种都做：开机等 10 秒，打开联系人（名字不在界面的字符串里的一个列表），用键往下翻两屏，再打开有对话的短信，在短信里打 `n`；`phone-shell --dump`，记下 `/run/phone/paint-stats.json` 里 `show_parts` 的 `key` 的 `draw`（每个键画了多久）。
+  4. 两种都做：开机等 10 秒，打开设置，依次第一次进五个子页（它们的字是界面的字），再打开联系人（名字不在界面的字符串里的一个列表），用键往下翻两屏，再打开有对话的短信，在短信里打 `n`；`phone-shell --dump`，记下 `/run/phone/paint-stats.json` 里 `show_parts` 的 `key` 的 `draw`（每个键画了多久），有预热时再做一次第 2 步。
   5. 内存紧张：照 §14.1 跑 `--only '^(内存不足|内存紧张)'`，然后 `journalctl -b -u phone-display | grep -i memory`，再做第 2 步。
-- 应该：第 1 步 `paint-warm` 的策略是 5（`SCHED_IDLE`），最多几十个 tick（每秒 100 个；开发机上的 30 ms 是 3 个），之后不再涨；第 2 步 `warm` 约 1080 万字节（预算 12 MB，整张表放得下）；第 3 步 `warm` 是 0，`rss_anon` 低约 10 MB；第 4 步有预热时 `draw` 比没有时短；第 5 步用例跑完 `warm` 是 0，内存回到正常几秒后又是约 1080 万。
-- 改不改：第 1 步的 tick 远超过 50（超过 0.5 s 的 CPU）：小核比估计的慢，考虑少做些（只做界面的字）或晚些做。有预热时第一个键反而慢：它没为输入停下（打字时看 `paint-warm` 的 tick 涨不涨）。内存回到正常后 `warm` 一直不回来：Shell 没发 `fine`（journal 里它的 `memory` 档）。
+  6. 预热时核的频率：重启，开机后照第 4 步进设置的子页，最后一个键一放就跑 `for i in $(seq 40); do s=$(cat /proc/$pid/task/$w/stat); c=$(echo $s | awk '{print $39}'); echo $c $(cat /sys/devices/system/cpu/cpu$c/cpufreq/scaling_cur_freq) $(echo $s | awk '{print $14+$15}'); sleep 0.05; done`（`pid`、`w` 照第 1 步；两秒里每 50 ms 一行：预热线程在哪个核上、那个核的频率、预热的 tick）。
+- 应该：第 1 步 `paint-warm` 的策略是 5（`SCHED_IDLE`），最多一百个 tick 左右（每秒 100 个；开发机上轮廓加覆盖率约 100 ms，是 10 个），之后不再涨；`/proc/…/sched` 里有 uclamp 的行时 `uclamp.max` 是 0（这个文件要内核开 `CONFIG_SCHED_DEBUG`，没有 uclamp 的行就跳过），journal 里没有 `without uclamp_max` 那一行。第 2 步 `warm` 约 1080 万字节（只有轮廓：待机屏上的汉字少，还学不出位置）；第 4 步以后的第 2 步接近 1258 万（12 MB 满了：覆盖率挤掉了界面以外的字的轮廓）。第 3 步 `warm` 是 0，`rss_anon` 低约 10 MB。第 4 步有预热时 `draw` 比没有时短，设置的子页短得最多。第 5 步用例跑完 `warm` 是 0，内存回到正常几秒后又是约 1080 万，再翻几页又接近 1258 万。第 6 步预热的 tick 涨的那几行，核的频率是它的最低一档（`scaling_available_frequencies` 的第一个），除非同一时刻那个核上还有别的在跑。
+- 改不改：第 1 步的 tick 远超过 100（超过 1 s 的 CPU）：小核比估计的慢，考虑少做些（覆盖率少几轮，或只做界面的字的轮廓）或晚些做。journal 里有 `without uclamp_max`：括号里的错误码和 `zcat /proc/config.gz | grep UCLAMP`（有这个文件时）交上来（`EOPNOTSUPP` 是内核没开 `CONFIG_UCLAMP_TASK`，`do_phone_kconfig` 本该拦下）。第 6 步 tick 涨时频率在高档、那个核上又没别的：uclamp 没起作用，交上第 1 步和第 6 步的输出。有预热时第一个键反而慢：它没为输入停下（打字时看 `paint-warm` 的 tick 涨不涨）。内存回到正常后 `warm` 一直不回来：Shell 没发 `fine`（journal 里它的 `memory` 档）。
 - 记到：本节（日期、镜像、每步的数字）；[37](37-motion.md) §2.14 的「**未上真机**」换成结果；中文和英文一起改。
 - 不要：第 3 步以后留着 `PHONE_PAINT_WARM=0`。
 

@@ -1,32 +1,36 @@
-//! Glyph outlines made ahead, in idle time (37-motion.md §2.14). A
-//! character drawn for the first time costs its outline (Noto CJK's are
-//! CFF charstrings, interpreted) and its coverage; canvas.rs keeps both
-//! once drawn, so the same page again costs neither. After boot a thread
-//! of the lowest priority (SCHED_IDLE) outlines the UI's own characters
-//! and the rest of GB2312's level 1 (warm.txt) into a store of its own,
-//! within budget(), and the drawing thread takes a glyph's outline from
-//! there when it has none of its own. It outlines only while the panel is
-//! lit, memory is not tight (the Shell's "memory") and nothing came for
-//! QUIET_MS: a key, a touch or a line from the Shell stops it before its
-//! next glyph. Memory tight, the store goes.
+//! Glyphs made ahead, in idle time (37-motion.md §2.14). A character
+//! drawn for the first time costs its outline (Noto CJK's are CFF
+//! charstrings, interpreted) and its coverage (rasterized at the pen's
+//! and the baseline's fractions); canvas.rs keeps both once drawn, so the
+//! same page again costs neither. After boot a thread of the lowest
+//! priority (SCHED_IDLE, uclamp_max UTIL_MAX) outlines the UI's own
+//! characters, rasterizes the most used of them at the spots the UI
+//! newly draws Han characters at most (counted as it draws: drawn()),
+//! and outlines the rest of GB2312's level 1 (warm.txt), into a store of
+//! its own within budget(); the drawing thread takes a glyph's outline and
+//! coverage from there when it has none of its own. It works only while
+//! the panel is lit, nothing moves on it, memory is not tight (the
+//! Shell's "memory") and nothing came for QUIET_MS: a key, a touch or a
+//! line from the Shell stops it before its next glyph. Memory tight, the
+//! store goes.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-use ab_glyph::{Font, FontRef, Outline, OutlineCurve};
+use ab_glyph::{Font, FontRef, Outline, OutlineCurve, Point, PxScale};
 
-use crate::canvas::{Face, Fonts, Han, Shown};
+use crate::canvas::{self, Face, Fonts, GlyphKey, Han, Shown};
 
 /// The characters, a part after each line starting with '#': the UI's own
 /// (its catalogs'), the most used first; the rest of GB2312's level 1
 /// (scripts/warm-chars.py).
 const CHARS: &str = include_str!("warm.txt");
 
-/// Bytes of outlines the store keeps at most (curves and entries): a
-/// 128th of the memory, within these (the whole list takes about 10.3 MB:
-/// 7.6 MB, most of it, on a phone of 1 GB).
+/// Bytes the store keeps at most (outlines, coverage and entries): a
+/// 128th of the memory, within these (the whole list's outlines take
+/// about 10.3 MB: 7.6 MB, most of it, on a phone of 1 GB).
 const WARM_MIN: usize = 2 << 20;
 const WARM_MAX: usize = 12 << 20;
 
@@ -40,27 +44,141 @@ fn budget() -> usize {
 /// How long nothing must have come before the next glyph is outlined.
 const QUIET_MS: u64 = 1000;
 
-/// What an entry of the store takes besides its curves: the key, the
-/// outline's bounds and vector, the map's slot.
+/// What an entry of the store takes besides its curves or coverage: the
+/// key, the outline's bounds and vector (the coverage's count), the
+/// map's slot.
 const ENTRY: usize = 64;
+
+/// The spots counted at most: another takes the place of the least seen,
+/// with its count plus one (the "space-saving" count of the most
+/// frequent).
+const SPOTS: usize = 64;
+
+/// The counts halve after so many glyphs, so what the UI draws now
+/// outweighs what it drew long ago.
+const HALVE: u32 = 4096;
+
+/// The spots the UI's characters are rasterized at: at most PICKS, each
+/// with PICK_MIN glyphs newly drawn there at least and an eighth of the
+/// most used spot's. Text is laid at fractions of a pixel (on the 6T a
+/// line of Han characters takes four pen fractions, and a baseline's
+/// fraction differs from one power of two of rows to the next), so the
+/// glyphs spread over many spots: the COVER most used of the UI's
+/// characters (in the catalogs, 78% of their Han characters) are
+/// rasterized at all of them, ROUND characters at a time.
+const PICKS: usize = 16;
+const PICK_MIN: u32 = 32;
+const COVER: usize = 256;
+const ROUND: usize = 64;
 
 /// A glyph in the outline caches: its font (where the FontRef is) and id.
 pub type Key = (usize, u16);
 
+/// Where Han characters are drawn: a font, a scale and the fractions of
+/// the pen and the baseline (a canvas::GlyphKey without its glyph).
+type Spot = (usize, u32, u32, u32, u32);
+
+fn spot_of(k: &GlyphKey) -> Spot {
+    (k.0, k.2, k.3, k.4, k.5)
+}
+
+/// The Han characters warm.txt lists and spots count.
+pub fn han(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x9fff | 0xf900..=0xfaff)
+}
+
 #[derive(Default)]
 struct Store {
-    at: HashMap<Key, Option<Outline>>,
+    /// Outlines, each with whether it is of the rest (the last job's: a
+    /// coverage that does not fit pushes them out).
+    at: HashMap<Key, (Option<Outline>, bool)>,
+    /// Coverage at the spots picked, by glyph.
+    cov: HashMap<GlyphKey, Arc<[u8]>>,
     bytes: usize,
+    /// Of bytes, the rest's outlines'.
+    rest: usize,
+}
+
+/// A spot: how many glyphs were newly drawn there (halved now and then),
+/// and where one was (its font, scale and place), to rasterize others as
+/// they would be drawn there.
+#[derive(Clone, Copy)]
+struct Seen {
+    n: u32,
+    font: &'static FontRef<'static>,
+    px: PxScale,
+    at: Point,
+}
+
+#[derive(Default)]
+struct Spots {
+    at: HashMap<Spot, Seen>,
+    counted: u32,
+    /// What the warm-up last picked; stale once another would be.
+    picked: Vec<Spot>,
+    stale: bool,
+}
+
+/// The order spots are picked in: the most used first.
+fn before(a: (&Spot, u32), b: (&Spot, u32)) -> bool {
+    a.1 > b.1 || (a.1 == b.1 && a.0 < b.0)
+}
+
+impl Spots {
+    /// One more glyph newly drawn at spot (seen like there): true when
+    /// it is not picked and would be now.
+    fn count(&mut self, spot: Spot, like: Seen) -> bool {
+        if !self.at.contains_key(&spot) && self.at.len() >= SPOTS {
+            if let Some((&least, &Seen { n, .. })) = self.at.iter().min_by_key(|(_, s)| s.n) {
+                self.at.remove(&least);
+                self.at.insert(spot, Seen { n, ..like });
+            }
+        }
+        self.at.entry(spot).or_insert(Seen { n: 0, ..like }).n += 1;
+        self.counted += 1;
+        if self.counted >= HALVE {
+            self.counted = 0;
+            self.at.retain(|_, s| {
+                s.n /= 2;
+                s.n > 0
+            });
+        }
+        let Some(n) = self.at.get(&spot).map(|s| s.n) else { return false };
+        if self.stale || n < PICK_MIN || self.picked.contains(&spot) {
+            return false;
+        }
+        let top = self.at.values().map(|s| s.n).max().unwrap_or(0);
+        let ahead = self.at.iter().filter(|(k, s)| before((k, s.n), (&spot, n))).count();
+        self.stale = n * 8 >= top && ahead < PICKS;
+        self.stale
+    }
+
+    /// The spots to rasterize the UI's characters at, the most used first.
+    fn pick(&mut self) -> Vec<(Spot, Seen)> {
+        let mut v: Vec<(Spot, Seen)> = self.at.iter().map(|(k, s)| (*k, *s)).collect();
+        v.sort_by(|a, b| b.1.n.cmp(&a.1.n).then(a.0.cmp(&b.0)));
+        let top = v.first().map_or(0, |p| p.1.n);
+        v.retain(|p| p.1.n >= PICK_MIN && p.1.n * 8 >= top);
+        v.truncate(PICKS);
+        self.picked = v.iter().map(|p| p.0).collect();
+        self.stale = false;
+        v
+    }
 }
 
 /// The warm-up's store and what it waits for.
 pub struct Gate {
-    store: Mutex<Store>,
-    /// Entries in the store, read without its lock.
+    store: RwLock<Store>,
+    /// Outlines and coverages in the store, read without its lock.
     kept: AtomicUsize,
+    covers: AtomicUsize,
+    spots: Mutex<Spots>,
+    /// Moved when a spot not picked would be: the warm-up picks again.
+    learned: AtomicU64,
     /// Milliseconds (ms()) when input or a line from the Shell last came.
     poked: AtomicU64,
     lit: AtomicBool,
+    moving: AtomicBool,
     tight: AtomicBool,
     han: AtomicU8,
     /// Moved when the store is dropped or the forms change: the warm-up
@@ -69,8 +187,9 @@ pub struct Gate {
     stop: AtomicBool,
     quiet_ms: AtomicU64,
     budget: AtomicUsize,
-    /// Glyphs the warm-up outlined, all along.
+    /// Glyphs the warm-up outlined, and rasterized, all along.
     outlined: AtomicU64,
+    covered: AtomicU64,
     /// This generation's warm-up is done: all of it, or the store full.
     complete: AtomicBool,
     lock: Mutex<()>,
@@ -78,10 +197,14 @@ pub struct Gate {
 }
 
 pub static GATE: LazyLock<Gate> = LazyLock::new(|| Gate {
-    store: Mutex::new(Store::default()),
+    store: RwLock::new(Store::default()),
     kept: AtomicUsize::new(0),
+    covers: AtomicUsize::new(0),
+    spots: Mutex::new(Spots::default()),
+    learned: AtomicU64::new(0),
     poked: AtomicU64::new(0),
     lit: AtomicBool::new(true),
+    moving: AtomicBool::new(false),
     tight: AtomicBool::new(false),
     han: AtomicU8::new(0),
     generation: AtomicU64::new(0),
@@ -89,6 +212,7 @@ pub static GATE: LazyLock<Gate> = LazyLock::new(|| Gate {
     quiet_ms: AtomicU64::new(QUIET_MS),
     budget: AtomicUsize::new(budget()),
     outlined: AtomicU64::new(0),
+    covered: AtomicU64::new(0),
     complete: AtomicBool::new(false),
     lock: Mutex::new(()),
     changed: Condvar::new(),
@@ -104,6 +228,38 @@ fn ms() -> u64 {
 /// until QUIET_MS after.
 pub fn poke() {
     GATE.poked.store(ms(), Ordering::Relaxed);
+}
+
+thread_local! {
+    /// This thread started the warm-up: it draws the panel's pictures.
+    static TEACHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// m locked, unless another thread holds it: the drawing thread does not
+/// wait for the warm-up's, which any other thread may preempt a long
+/// while (SCHED_IDLE).
+fn now<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The drawing thread newly drew Han glyph g (key) of font f: one more
+/// at its spot (none while the warm-up holds the spots). A spot the
+/// warm-up would now pick wakes it.
+pub fn drawn(f: &'static FontRef<'static>, key: GlyphKey, g: &ab_glyph::Glyph) {
+    if !TEACHES.with(|t| t.get()) {
+        return;
+    }
+    let Some(mut spots) = now(&GATE.spots) else { return };
+    if spots.count(spot_of(&key), Seen { n: 0, font: f, px: g.scale, at: g.position }) {
+        drop(spots);
+        GATE.tell(|| {
+            GATE.learned.fetch_add(1, Ordering::Relaxed);
+        });
+    }
 }
 
 fn forms_of(h: Han) -> u8 {
@@ -131,6 +287,14 @@ fn parts() -> Vec<Vec<char>> {
     out
 }
 
+/// What the warm-up does to a character: outline it in a face (of the
+/// rest's or not), or rasterize it at a spot.
+#[derive(Clone, Copy)]
+enum Job<'a> {
+    Outline(Face, bool),
+    Cover(&'a Seen),
+}
+
 /// What the warm-up outlines, in order: the UI's characters in the regular
 /// face and in bold (titles), then the rest in the regular.
 fn jobs() -> Vec<(Face, Vec<char>)> {
@@ -144,8 +308,23 @@ impl Gate {
         self.lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn kept(&self) -> MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    fn kept(&self) -> RwLockWriteGuard<'_, Store> {
+        self.store.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The store to read, unless the warm-up is writing it: the drawing
+    /// thread does not wait for a thread at SCHED_IDLE, which any other
+    /// thread may preempt a long while.
+    fn reading(&self) -> Option<RwLockReadGuard<'_, Store>> {
+        match self.store.try_read() {
+            Ok(s) => Some(s),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    fn spots(&self) -> MutexGuard<'_, Spots> {
+        self.spots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A change the warm-up waits on.
@@ -155,13 +334,21 @@ impl Gate {
         self.changed.notify_all();
     }
 
-    /// The panel lit or off: off, nothing is outlined.
+    /// The panel lit or off: off, nothing is made.
     pub fn lit(&self, on: bool) {
         self.tell(|| self.lit.store(on, Ordering::Relaxed));
     }
 
+    /// Something moves on the panel (the renderer said "motion"): nothing
+    /// is made until it settles. The Shell raises the floor of the CPU
+    /// the renderer's group runs at meanwhile (cpu.uclamp.min), which a
+    /// thread's uclamp_max does not go below.
+    pub fn moving(&self, on: bool) {
+        self.tell(|| self.moving.store(on, Ordering::Relaxed));
+    }
+
     /// Memory tight (the Shell's "memory"): the store goes, and nothing is
-    /// outlined until it is fine again, when the warm-up starts over.
+    /// made until it is fine again, when the warm-up starts over.
     pub fn memory(&self, tight: bool) {
         if tight {
             self.drop_all();
@@ -173,13 +360,15 @@ impl Gate {
         });
     }
 
-    /// The frames' Han forms: another, the store of the old ones goes and
-    /// the warm-up starts over in the new.
+    /// The frames' Han forms: another, the store of the old ones goes, the
+    /// spots (of the old ones' faces) are counted anew and the warm-up
+    /// starts over in the new.
     pub fn forms(&self, h: Han) {
         if self.han.load(Ordering::Relaxed) == forms_of(h) {
             return;
         }
         self.drop_all();
+        *self.spots() = Spots::default();
         self.tell(|| {
             self.han.store(forms_of(h), Ordering::Relaxed);
             self.generation.fetch_add(1, Ordering::Relaxed);
@@ -190,22 +379,33 @@ impl Gate {
         let mut s = self.kept();
         *s = Store::default();
         self.kept.store(0, Ordering::Relaxed);
+        self.covers.store(0, Ordering::Relaxed);
     }
 
     /// Bytes the store holds.
     pub fn bytes(&self) -> usize {
-        self.kept().bytes
+        self.store.read().unwrap_or_else(PoisonError::into_inner).bytes
     }
 
-    /// The outline kept for key, if any (None inside: a glyph with none).
+    /// The outline kept for key, if any (None inside: a glyph with none);
+    /// none while the warm-up holds the store.
     pub fn outline(&self, key: Key) -> Option<Option<Outline>> {
         if self.kept.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        self.kept().at.get(&key).cloned()
+        self.reading()?.at.get(&key).map(|e| e.0.clone())
     }
 
-    /// Until the next glyph may be outlined: false when the warm-up is to
+    /// The coverage kept for glyph key, if any; none while the warm-up
+    /// holds the store.
+    pub fn coverage(&self, key: &GlyphKey) -> Option<Arc<[u8]>> {
+        if self.covers.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        self.reading()?.cov.get(key).cloned()
+    }
+
+    /// Until the next glyph may be made: false when the warm-up is to
     /// start over (another generation) or stop.
     fn wait(&self, generation: u64) -> bool {
         let mut g = self.guard();
@@ -213,7 +413,7 @@ impl Gate {
             if self.stop.load(Ordering::Relaxed) || self.generation.load(Ordering::Relaxed) != generation {
                 return false;
             }
-            if !self.lit.load(Ordering::Relaxed) || self.tight.load(Ordering::Relaxed) {
+            if !self.lit.load(Ordering::Relaxed) || self.moving.load(Ordering::Relaxed) || self.tight.load(Ordering::Relaxed) {
                 g = self.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
@@ -225,8 +425,9 @@ impl Gate {
         }
     }
 
-    /// Outlines ch in face f into the store; false once the store is full.
-    fn outline_one(&self, f: &'static FontRef<'static>, ch: char) -> bool {
+    /// Outlines ch in face f into the store (of the rest's or not); false
+    /// once the store is full.
+    fn outline_one(&self, f: &'static FontRef<'static>, ch: char, rest: bool) -> bool {
         let id = f.glyph_id(ch);
         let key = (f as *const FontRef as usize, id.0);
         if id.0 == 0 || self.kept().at.contains_key(&key) {
@@ -243,34 +444,99 @@ impl Gate {
             return false;
         }
         s.bytes += size;
-        s.at.insert(key, out);
+        if rest {
+            s.rest += size;
+        }
+        s.at.insert(key, (out, rest));
         self.kept.store(s.at.len(), Ordering::Relaxed);
         true
     }
 
-    /// The warm-up: each job's characters, one glyph at a time, each when
-    /// wait lets it; done (or full), until the next generation.
+    /// Rasterizes ch where seen into the store as the drawing thread
+    /// would there (from the outline kept, or one parsed and let go);
+    /// false once the store is full, the rest's outlines pushed out.
+    fn cover_one(&self, seen: &Seen, ch: char) -> bool {
+        let f = seen.font;
+        let id = f.glyph_id(ch);
+        let key: GlyphKey = (f as *const FontRef as usize, id.0, seen.px.x.to_bits(), seen.px.y.to_bits(), seen.at.x.fract().to_bits(), seen.at.y.fract().to_bits());
+        if id.0 == 0 || self.kept().cov.contains_key(&key) {
+            return true;
+        }
+        let Some(outline) = self.outline((key.0, id.0)).unwrap_or_else(|| f.outline(id)) else { return true };
+        let v: Arc<[u8]> = canvas::coverage(&canvas::outlined(f, id.with_scale_and_position(seen.px, seen.at), outline)).into();
+        self.covered.fetch_add(1, Ordering::Relaxed);
+        let size = ENTRY + v.len();
+        let budget = self.budget.load(Ordering::Relaxed);
+        let mut s = self.kept();
+        if s.bytes + size > budget && s.rest > 0 {
+            let Store { at, bytes, rest, .. } = &mut *s;
+            at.retain(|_, e| !e.1);
+            (*bytes, *rest) = (*bytes - *rest, 0);
+            self.kept.store(at.len(), Ordering::Relaxed);
+        }
+        if s.bytes + size > budget {
+            return false;
+        }
+        s.bytes += size;
+        s.cov.insert(key, v);
+        self.covers.store(s.cov.len(), Ordering::Relaxed);
+        true
+    }
+
+    /// The spots to rasterize the UI's characters at; the coverage kept
+    /// at others goes.
+    fn pick(&self) -> Vec<Seen> {
+        let picks = self.spots().pick();
+        let mut s = self.kept();
+        let Store { cov, bytes, .. } = &mut *s;
+        cov.retain(|k, v| {
+            let keep = picks.iter().any(|p| p.0 == spot_of(k));
+            if !keep {
+                *bytes -= ENTRY + v.len();
+            }
+            keep
+        });
+        self.covers.store(cov.len(), Ordering::Relaxed);
+        picks.into_iter().map(|p| p.1).collect()
+    }
+
+    /// The warm-up: the UI's characters outlined, the COVER most used of
+    /// them rasterized at the spots picked (ROUND characters at all of
+    /// them at a time), then the rest outlined, one glyph at a time, each
+    /// when wait lets it; done (or full), until the next generation or
+    /// another spot would be picked.
     fn run(&self, fonts: &'static Fonts) {
-        let jobs = jobs();
+        let mut jobs = jobs();
+        let rest = jobs.pop().map(|j| j.1).unwrap_or_default();
+        let ui = parts().into_iter().next().unwrap_or_default();
         loop {
-            let generation = self.generation.load(Ordering::Relaxed);
+            let (generation, learned) = (self.generation.load(Ordering::Relaxed), self.learned.load(Ordering::Relaxed));
             self.complete.store(false, Ordering::Relaxed);
+            let picks = self.pick();
+            let mut work: Vec<(Job, &[char])> = jobs.iter().map(|(face, chars)| (Job::Outline(*face, false), &chars[..])).collect();
+            for round in ui[..COVER.min(ui.len())].chunks(ROUND) {
+                work.extend(picks.iter().map(|seen| (Job::Cover(seen), round)));
+            }
+            work.push((Job::Outline(Face::Sans, true), &rest));
             let mut complete = true;
-            'jobs: for (face, chars) in &jobs {
-                for &ch in chars {
+            'jobs: for (job, chars) in &work {
+                for &ch in *chars {
                     if !self.wait(generation) {
                         complete = false;
                         break 'jobs;
                     }
-                    let f = fonts.face(Shown { face: *face, han: forms(self.han.load(Ordering::Relaxed)) });
-                    if !self.outline_one(f, ch) {
+                    let room = match *job {
+                        Job::Outline(face, rest) => self.outline_one(fonts.face(Shown { face, han: forms(self.han.load(Ordering::Relaxed)) }), ch, rest),
+                        Job::Cover(seen) => self.cover_one(seen, ch),
+                    };
+                    if !room {
                         break 'jobs;
                     }
                 }
             }
             self.complete.store(complete, Ordering::Relaxed);
             let mut g = self.guard();
-            while !self.stop.load(Ordering::Relaxed) && self.generation.load(Ordering::Relaxed) == generation {
+            while !self.stop.load(Ordering::Relaxed) && self.generation.load(Ordering::Relaxed) == generation && self.learned.load(Ordering::Relaxed) == learned {
                 g = self.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
             }
             if self.stop.load(Ordering::Relaxed) {
@@ -280,21 +546,65 @@ impl Gate {
     }
 }
 
+/// The utilization schedutil may ask a core's clock for on the warm-up's
+/// behalf, of 1024 (its thread's uclamp_max): none, so it never raises
+/// one. The kernel needs CONFIG_UCLAMP_TASK.
+const UTIL_MAX: u32 = 0;
+
+/// struct sched_attr of sched_setattr(2), as Linux 5.3 has it (with the
+/// utilization clamps).
+#[repr(C)]
+#[derive(Default)]
+struct SchedAttr {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+    util_min: u32,
+    util_max: u32,
+}
+
+const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
+const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
+const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
+
 /// This thread at the lowest priority: SCHED_IDLE runs it only on a CPU
-/// with nothing else to run.
-fn lowest() {
+/// with nothing else to run; and its uclamp_max UTIL_MAX, where the
+/// kernel has utilization clamps (else why not).
+fn lowest() -> std::io::Result<()> {
     let p = libc::sched_param { sched_priority: 0 };
     // SAFETY: sets the calling thread's own policy from a valid param.
     unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &p) };
+    let attr = SchedAttr {
+        size: std::mem::size_of::<SchedAttr>() as u32,
+        flags: SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MAX,
+        util_max: UTIL_MAX,
+        ..SchedAttr::default()
+    };
+    // SAFETY: the kernel reads attr.size bytes from attr, which outlives
+    // the call, and changes only the calling thread.
+    if unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &attr as *const SchedAttr, 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// The warm-up for fonts' faces, on a thread of its own (the panel's
-/// renderer only: the Shell's snapshot renderers draw a page or two).
+/// renderer only: the Shell's snapshot renderers draw a page or two),
+/// taught where text is drawn by the calling thread.
 pub fn start(fonts: &'static Fonts) -> Option<std::thread::JoinHandle<()>> {
+    TEACHES.with(|t| t.set(true));
     std::thread::Builder::new()
         .name("paint-warm".into())
         .spawn(move || {
-            lowest();
+            if let Err(e) = lowest() {
+                eprintln!("phone-paint: glyph warm-up without uclamp_max ({e}): schedutil may raise a clock for it (CONFIG_UCLAMP_TASK)");
+            }
             GATE.run(fonts);
         })
         .ok()
@@ -318,9 +628,11 @@ pub mod tests {
     /// GATE as at the start.
     pub fn reset(quiet_ms: u64, budget: usize) {
         GATE.drop_all();
+        *GATE.spots() = Spots::default();
         GATE.tell(|| {
             GATE.stop.store(false, Ordering::Relaxed);
             GATE.lit.store(true, Ordering::Relaxed);
+            GATE.moving.store(false, Ordering::Relaxed);
             GATE.tight.store(false, Ordering::Relaxed);
             GATE.han.store(0, Ordering::Relaxed);
             GATE.quiet_ms.store(quiet_ms, Ordering::Relaxed);
@@ -336,6 +648,10 @@ pub mod tests {
 
     pub fn tight() -> bool {
         GATE.tight.load(Ordering::Relaxed)
+    }
+
+    pub fn moving() -> bool {
+        GATE.moving.load(Ordering::Relaxed)
     }
 
     pub fn defaults() {
@@ -393,11 +709,13 @@ pub mod tests {
         stop(t);
     }
 
-    // With the panel off it outlines nothing, lit it goes on; memory tight
-    // (the Shell's "memory"), the store goes at once and nothing is
-    // outlined; fine again, it starts over and keeps the list again.
+    // With the panel off it makes nothing, lit it goes on, but not while
+    // something moves on it (the Shell boosts the CPU then); memory tight
+    // (the Shell's "memory"), the store goes at once, the coverage made
+    // ahead with the outlines, and nothing is made; fine again, it starts
+    // over and keeps the same again (the spots it learned kept).
     #[test]
-    fn the_warm_up_waits_for_the_panel_and_memory() {
+    fn the_warm_up_waits_for_the_panel_motion_and_memory() {
         let _one = one();
         let Some(fonts) = fonts() else {
             eprintln!("no fonts: skipped");
@@ -405,23 +723,244 @@ pub mod tests {
         };
         reset(0, usize::MAX);
         GATE.lit(false);
-        let base = outlined();
+        let base = (outlined(), covered());
         let t = start(fonts);
+        learn(fonts);
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(outlined(), base, "outlined with the panel off");
+        assert_eq!((outlined(), covered()), base, "made glyphs with the panel off");
+        GATE.moving(true);
         GATE.lit(true);
-        assert!(until(Duration::from_secs(20), complete), "lit, it did not finish");
-        let full = GATE.bytes();
-        assert!(full > 0);
-        GATE.memory(true);
-        assert_eq!((GATE.bytes(), GATE.kept.load(Ordering::Relaxed)), (0, 0), "memory tight, the store stays");
-        let at = outlined();
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(outlined(), at, "outlined with memory tight");
+        assert_eq!((outlined(), covered()), base, "made glyphs while something moved");
+        GATE.moving(false);
+        assert!(until(Duration::from_secs(20), done_covering), "lit and still, it did not finish");
+        let full = GATE.bytes();
+        let covers = GATE.covers.load(Ordering::Relaxed);
+        assert!(full > 0 && covers > 0);
+        GATE.memory(true);
+        assert_eq!((GATE.bytes(), GATE.kept.load(Ordering::Relaxed), GATE.covers.load(Ordering::Relaxed)), (0, 0, 0), "memory tight, the store stays");
+        let at = (outlined(), covered());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!((outlined(), covered()), at, "made glyphs with memory tight");
         assert!(GATE.outline((0, 1)).is_none());
         GATE.memory(false);
-        assert!(until(Duration::from_secs(20), || complete() && GATE.bytes() == full), "fine again, it did not keep the list again ({} of {full} bytes)", GATE.bytes());
+        assert!(until(Duration::from_secs(20), || done_covering() && GATE.bytes() == full), "fine again, it did not keep the same again ({} of {full} bytes)", GATE.bytes());
+        assert_eq!(GATE.covers.load(Ordering::Relaxed), covers);
         stop(t);
+    }
+
+    // A page of the UI's most used characters, never drawn before, drawn
+    // once the warm-up has learned where pages like it draw (480x640@2)
+    // and rasterized them there: every one of its Han glyphs comes from
+    // the store, none is rasterized, and the picture is byte for byte the
+    // one rasterizing drew.
+    #[test]
+    fn a_page_drawn_from_warmed_coverage_rasterizes_none() {
+        let _one = one();
+        let Some(fonts) = fonts() else {
+            eprintln!("no fonts: skipped");
+            return;
+        };
+        reset(0, usize::MAX);
+        GATE.lit(false);
+        let t = start(fonts);
+        let (page, _) = ui_page(0, 8);
+        let draw = |f: &Frame| {
+            let mut cv = Canvas::new(480, 640, 2.0, fonts);
+            let before = canvas::coverage_counts();
+            paint::draw(&mut cv, f, &mut State::default());
+            let after = canvas::coverage_counts();
+            (cv.pm.data().to_vec(), after.1 - before.1, after.2 - before.2)
+        };
+        canvas::release();
+        let (rasterized_pic, _, rasterized_first) = draw(&page);
+        canvas::release();
+        learn(fonts);
+        GATE.lit(true);
+        assert!(until(Duration::from_secs(20), done_covering), "the warm-up did not rasterize the UI's characters");
+        let (ahead_pic, taken, rasterized) = draw(&page);
+        stop(t);
+        assert!(rasterized_pic == ahead_pic, "the coverage made ahead draws another picture");
+        assert!(rasterized_first >= 150 && taken >= 150 && rasterized == 0, "{rasterized_first} rasterized the first time; with the coverage made ahead {taken} taken from the store, {rasterized} rasterized");
+    }
+
+    // The drawing thread teaches the warm-up where it newly draws Han
+    // characters: a glyph rasterized counts once at its spot (its key but
+    // the glyph); Latin, a glyph drawn again from the kept coverage and a
+    // thread that did not start the warm-up count nothing. The table keeps
+    // SPOTS (another takes the least seen's place, from its count), the
+    // counts halve every HALVE glyphs, the picks are the most used (at
+    // least PICK_MIN and an eighth of the first), and a spot that would
+    // now be picked says so once, until the warm-up picks again.
+    #[test]
+    fn the_warm_up_learns_where_han_text_is_drawn() {
+        let _one = one();
+        let Some(fonts) = fonts() else {
+            eprintln!("no fonts: skipped");
+            return;
+        };
+        reset(QUIET_MS, usize::MAX);
+        canvas::release();
+        TEACHES.with(|t| t.set(true));
+        let counted = || GATE.spots().at.values().map(|s| s.n).sum::<u32>();
+        let mut cv = Canvas::new(200, 60, 2.0, fonts);
+        cv.text(Face::Sans, 14.0, 3.0, 2.0, "Kario 12:45", canvas::Rgb(0, 0, 0));
+        assert_eq!(counted(), 0, "Latin counted");
+        let han_text = "\u{4f60}\u{597d}\u{4e16}\u{754c}";
+        cv.text(Face::Sans, 14.0, 3.0, 2.0, han_text, canvas::Rgb(0, 0, 0));
+        assert_eq!(counted(), 4);
+        for g in canvas::glyphs(fonts, 2.0, Shown { face: Face::Sans, han: Han::Sc }, 14.0, 3.0, 2.0, han_text, 0) {
+            assert!(GATE.spots().at.contains_key(&spot_of(&g.key)), "{:?} not counted at its spot", g.key);
+        }
+        cv.text(Face::Sans, 14.0, 3.0, 2.0, han_text, canvas::Rgb(0, 0, 0));
+        std::thread::spawn(move || Canvas::new(200, 60, 2.0, fonts).text(Face::Bold, 14.0, 3.0, 2.0, han_text, canvas::Rgb(0, 0, 0))).join().unwrap();
+        assert_eq!(counted(), 4, "drawn again, or on another thread");
+        TEACHES.with(|t| t.set(false));
+
+        let like = Seen { n: 0, font: &fonts.sans, px: PxScale::from(20.0), at: ab_glyph::point(0.0, 0.0) };
+        let spot = |i: u32| (0usize, i, 0, 0, 0);
+        let mut s = Spots::default();
+        for i in 0..SPOTS as u32 {
+            for _ in 0..=i {
+                s.count(spot(i), like);
+            }
+        }
+        s.count(spot(1000), like);
+        assert!(!s.at.contains_key(&spot(0)) && s.at[&spot(1000)].n == 2 && s.at.len() == SPOTS, "the least seen made way, its count taken on");
+        let mut s = Spots::default();
+        for _ in 0..HALVE - 1 {
+            s.count(spot(1), like);
+        }
+        s.count(spot(2), like);
+        assert_eq!((s.at[&spot(1)].n, s.at.get(&spot(2)).map(|e| e.n)), ((HALVE - 1) / 2, None), "halved");
+
+        let add = |s: &mut Spots, i: u32, n: u32| (0..n).map(|_| s.count(spot(i), like)).filter(|&w| w).count();
+        let mut s = Spots::default();
+        assert_eq!(add(&mut s, 4, PICK_MIN - 1), 0, "under PICK_MIN");
+        assert_eq!(add(&mut s, 4, 1), 1);
+        let mut s = Spots::default();
+        assert_eq!(add(&mut s, 1, 400), 1, "a spot to pick says so once");
+        assert_eq!(add(&mut s, 2, 60), 0, "and not again until the warm-up picks");
+        let picks: Vec<Spot> = s.pick().into_iter().map(|p| p.0).collect();
+        assert_eq!(picks, [spot(1), spot(2)]);
+        assert_eq!(add(&mut s, 3, 49), 0, "under an eighth of the first");
+        assert_eq!(add(&mut s, 2, 100), 0, "picked already");
+        assert_eq!(add(&mut s, 3, 1), 1, "an eighth of the first now");
+        assert_eq!(s.pick().len(), 3);
+        for i in 10..10 + PICKS as u32 {
+            add(&mut s, i, 200);
+        }
+        assert_eq!(s.pick().len(), PICKS);
+        assert_eq!(add(&mut s, 3, 1000), 1, "past the least picked");
+    }
+
+    // Coverage shares the store's budget with the outlines: the warm-up,
+    // done with the whole list's outlines, learns of spots (the drawing
+    // thread draws pages), wakes and rasterizes the UI's most used
+    // characters there, the rest's outlines pushed out where they do not
+    // fit, the UI's kept; the store keeps within its budget.
+    #[test]
+    fn coverage_made_ahead_shares_the_budget() {
+        let _one = one();
+        let Some(fonts) = fonts() else {
+            eprintln!("no fonts: skipped");
+            return;
+        };
+        reset(0, usize::MAX);
+        let t = start(fonts);
+        assert!(until(Duration::from_secs(20), complete), "it did not finish");
+        let (outlines, rest) = (GATE.bytes(), GATE.kept().rest);
+        stop(t);
+        let budget = outlines + (128 << 10);
+        reset(0, budget);
+        let t = start(fonts);
+        assert!(until(Duration::from_secs(20), complete), "it did not finish");
+        assert_eq!(GATE.bytes(), outlines, "the whole list's outlines first, no spot learned yet");
+        learn(fonts);
+        assert!(until(Duration::from_secs(20), done_covering), "it did not rasterize the UI's characters");
+        let (bytes, ui_kept, covers, rest_left) = {
+            let s = GATE.kept();
+            (s.bytes, s.at.values().filter(|e| !e.1).count(), s.cov.len(), s.rest)
+        };
+        let picked = GATE.spots().picked.len();
+        stop(t);
+        assert!(bytes <= budget, "{bytes} bytes kept of {budget}");
+        let ids = |face: Face| {
+            let f = fonts.face(Shown { face, han: Han::Sc });
+            parts()[0].iter().map(|&c| f.glyph_id(c).0).filter(|&id| id != 0).collect::<std::collections::HashSet<u16>>().len()
+        };
+        assert_eq!(ui_kept, ids(Face::Sans) + ids(Face::Bold), "the UI's outlines pushed out");
+        assert!(picked > 0 && covers == picked * COVER, "{covers} coverages kept at {picked} spots");
+        assert!(rest_left < rest, "the rest's outlines not pushed out ({rest_left} of {rest} bytes)");
+    }
+
+    // The warm-up's thread runs at SCHED_IDLE, and its uclamp_max is
+    // UTIL_MAX where the kernel has utilization clamps; where it has none
+    // (before Linux 5.3, or no CONFIG_UCLAMP_TASK) it says why and still
+    // runs at SCHED_IDLE.
+    #[test]
+    fn the_warm_thread_runs_idle_and_clamped() {
+        assert_eq!(std::mem::size_of::<SchedAttr>(), 56, "SCHED_ATTR_SIZE_VER1");
+        let (res, policy, got) = std::thread::spawn(|| {
+            let res = lowest();
+            // SAFETY: reads the calling thread's own policy and attributes
+            // into got, which outlives the call.
+            let policy = unsafe { libc::sched_getscheduler(0) };
+            let mut got = SchedAttr::default();
+            let ok = unsafe { libc::syscall(libc::SYS_sched_getattr, 0, &mut got as *mut SchedAttr, std::mem::size_of::<SchedAttr>() as u32, 0) } == 0;
+            (res.map_err(|e| e.raw_os_error()), policy, ok.then_some(got))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(policy, libc::SCHED_IDLE);
+        match res {
+            Ok(()) => {
+                let got = got.expect("sched_getattr");
+                assert!(got.size >= 56 && got.util_max == UTIL_MAX, "uclamp_max {} (size {})", got.util_max, got.size);
+            }
+            Err(e) => assert!(matches!(e, Some(libc::EINVAL | libc::EOPNOTSUPP)), "sched_setattr: {e:?}"),
+        }
+    }
+
+    // The drawing thread does not wait for the warm-up's store or spots:
+    // held (by the warm-up, at SCHED_IDLE, which any other thread may
+    // preempt), a glyph is not taken from the store, so it is parsed and
+    // rasterized as without the warm-up, nor counted at its spot.
+    #[test]
+    fn the_drawing_thread_does_not_wait_for_the_warm_up() {
+        let _one = one();
+        let Some(fonts) = fonts() else {
+            eprintln!("no fonts: skipped");
+            return;
+        };
+        reset(QUIET_MS, usize::MAX);
+        let f = fonts.face(Shown { face: Face::Sans, han: Han::Sc });
+        let (ch, px, at) = ('\u{4f60}', PxScale::from(28.0), ab_glyph::point(0.0, 0.0));
+        warm_now(fonts, [ch]);
+        assert!(GATE.cover_one(&Seen { n: 0, font: f, px, at }, ch));
+        let id = f.glyph_id(ch);
+        let key: GlyphKey = (f as *const FontRef as usize, id.0, px.x.to_bits(), px.y.to_bits(), 0f32.to_bits(), 0f32.to_bits());
+        assert!(GATE.outline((key.0, id.0)).is_some() && GATE.coverage(&key).is_some());
+        let ((held, holds), (release, released)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let holder = std::thread::spawn(move || {
+            let (_s, _p) = (GATE.kept(), GATE.spots());
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+        holds.recv().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            TEACHES.with(|t| t.set(true));
+            let got = (GATE.outline((key.0, id.0)).is_none(), GATE.coverage(&key).is_none());
+            drawn(f, key, &id.with_scale_and_position(px, at));
+            let _ = tx.send(got);
+        });
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(got, Ok((true, true)), "the drawing thread waited for the warm-up");
+        assert!(GATE.spots().at.is_empty(), "counted while the warm-up held the spots");
+        reset(QUIET_MS, budget());
     }
 
     // The store keeps within its budget: full, the warm-up stops, the
@@ -529,6 +1068,25 @@ pub mod tests {
         GATE.outlined.load(Ordering::Relaxed)
     }
 
+    fn covered() -> u64 {
+        GATE.covered.load(Ordering::Relaxed)
+    }
+
+    /// The warm-up is done, and has rasterized at spots it learned.
+    fn done_covering() -> bool {
+        complete() && GATE.covers.load(Ordering::Relaxed) > 0
+    }
+
+    /// Pages laid as ui_page lays the UI's characters, of the rest's,
+    /// drawn on this thread (480x640@2), as the panel's drawing thread
+    /// would: where they draw Han characters is counted if it started the
+    /// warm-up.
+    fn learn(fonts: &'static Fonts) {
+        for n in [0, 224, 448] {
+            paint::draw(&mut Canvas::new(480, 640, 2.0, fonts), &new_page(n, 8).0, &mut State::default());
+        }
+    }
+
     /// Polls until f holds, at most for d.
     fn until(d: Duration, f: impl Fn() -> bool) -> bool {
         let end = Instant::now() + d;
@@ -550,7 +1108,15 @@ pub mod tests {
     /// a title of 12 and a subtitle of 16 (7 rows show at 480x640@2, 8 at
     /// 1080x2340@4.5); and the characters.
     fn new_page(n: usize, rows: usize) -> (Frame, Vec<char>) {
-        let chars = parts()[1][n..n + rows * 28].to_vec();
+        list_of(parts()[1][n..n + rows * 28].to_vec())
+    }
+
+    /// The same of the UI's characters, the most used first.
+    fn ui_page(n: usize, rows: usize) -> (Frame, Vec<char>) {
+        list_of(parts()[0][n..n + rows * 28].to_vec())
+    }
+
+    fn list_of(chars: Vec<char>) -> (Frame, Vec<char>) {
         let body: Vec<_> = chars.chunks(28).map(|c| serde_json::json!({"kind": "item", "title": c[..12].iter().collect::<String>(), "subtitle": c[12..].iter().collect::<String>()})).collect();
         (serde_json::from_value(serde_json::json!({"t": "frame", "screen": "t/new", "theme": "light", "title": "Kario", "body": body})).unwrap(), chars)
     }
@@ -581,8 +1147,66 @@ pub mod tests {
     pub fn warm_now(fonts: &'static Fonts, chars: impl IntoIterator<Item = char>) {
         let f = fonts.face(Shown { face: Face::Sans, han: Han::Sc });
         for ch in chars {
-            assert!(GATE.outline_one(f, ch), "the store full");
+            assert!(GATE.outline_one(f, ch, false), "the store full");
         }
+    }
+
+    /// Rasterizes chars now, on this thread, at the spots the warm-up
+    /// would pick; how many spots.
+    pub fn cover_now(chars: &[char]) -> usize {
+        let picks = GATE.pick();
+        for round in chars.chunks(ROUND) {
+            for seen in &picks {
+                for &ch in round {
+                    assert!(GATE.cover_one(seen, ch), "the store full");
+                }
+            }
+        }
+        picks.len()
+    }
+
+    // `cargo test --release spots_bench -- --ignored --nocapture`: 20
+    // list pages of the Shell's zh-Hans strings drawn on the live
+    // display's way at 480x640@2 and 1080x2340@4.5: how many spots their
+    // Han characters spread over and what share the most used 4, 8 and 16
+    // take; and what share of the catalog's Han characters the most used
+    // of the UI's take (37-motion.md §2.14).
+    #[test]
+    #[ignore]
+    fn spots_bench() {
+        let _one = one();
+        let fonts = fonts().expect("fonts");
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../shell/locale/zh-Hans.json")).expect("catalog");
+        let catalog: HashMap<String, String> = serde_json::from_str(&src).unwrap();
+        let mut lines: Vec<&String> = catalog.values().filter(|s| s.chars().any(han) && s.chars().count() < 14).collect();
+        lines.sort();
+        TEACHES.with(|t| t.set(true));
+        for (w, h, s) in [(480, 640, 2.0), (1080, 2340, 4.5)] {
+            reset(QUIET_MS, usize::MAX);
+            canvas::release();
+            let mut st = State::default();
+            let mut layers = Layers::new(w, h, fonts);
+            for (i, rows) in lines.chunks(16).take(20).enumerate() {
+                let body: Vec<_> = rows.chunks(2).map(|r| serde_json::json!({"kind": "item", "title": r[0], "subtitle": r.get(1).map_or("", |s| s.as_str())})).collect();
+                let f: Frame = serde_json::from_value(serde_json::json!({"t": "frame", "screen": format!("t/{i}"), "theme": "light", "title": rows[0], "body": body})).unwrap();
+                shown(&mut layers, &mut st, &f, s, fonts);
+            }
+            let mut n: Vec<u32> = GATE.spots().at.values().map(|s| s.n).collect();
+            n.sort_by(|a, b| b.cmp(a));
+            let total: u32 = n.iter().sum();
+            let share = |k: usize| 100.0 * n.iter().take(k).sum::<u32>() as f64 / total as f64;
+            println!("spots_bench {w}x{h}@{s}: {total} glyphs newly drawn over {} spots (of {SPOTS} kept); the most used 4 take {:.0}%, 8 {:.0}%, 16 {:.0}%", n.len(), share(4), share(8), share(16));
+        }
+        TEACHES.with(|t| t.set(false));
+        let mut by = HashMap::new();
+        for c in catalog.values().flat_map(|s| s.chars()).filter(|&c| han(c)) {
+            *by.entry(c).or_insert(0usize) += 1;
+        }
+        let all: usize = by.values().sum();
+        let ui = &parts()[0];
+        let shares: Vec<String> = [64, 128, 256, 512, 1024].iter().map(|&k| format!("{k} {:.0}%", 100.0 * ui[..k].iter().map(|c| by.get(c).copied().unwrap_or(0)).sum::<usize>() as f64 / all as f64)).collect();
+        println!("spots_bench: the most used of the UI's characters, of the Shell catalog's Han characters: {}", shares.join(", "));
+        reset(QUIET_MS, budget());
     }
 
     fn median(mut v: Vec<f64>) -> f64 {
@@ -594,21 +1218,34 @@ pub mod tests {
     // page of about 200 characters not drawn before, and the candidates of the
     // first key typed, on the live display's way at the bar phone's
     // 480x640@2 and the 6T's 1080x2340@4.5: the first time, the same again,
-    // and the first time with the outlines made ahead; then what the whole
-    // warm-up takes, in time and bytes (37-motion.md §2.14).
+    // the first time with the outlines made ahead, and with their coverage
+    // too, made where four pages like it and the candidates drew before;
+    // then what the whole warm-up takes, in time and bytes (37-motion.md
+    // §2.14).
     #[test]
     #[ignore]
     fn first_use_bench() {
         let _one = one();
         let fonts = fonts().expect("fonts");
         reset(QUIET_MS, usize::MAX);
+        TEACHES.with(|t| t.set(true));
         let (a, new) = new_page(0, 8);
         let b = page("t/latin", &(0..20).map(|i| format!("Row {i} of the list")).collect::<Vec<_>>());
+        let cands: Vec<char> = candidates(true).ime[1].items.concat().chars().collect();
+        let mut costs = Vec::new();
         for (w, h, s) in [(480, 640, 2.0), (1080, 2340, 4.5)] {
             let mut st = State::default();
             let mut layers = Layers::new(w, h, fonts);
+            *GATE.spots() = Spots::default();
+            for n in [400, 624, 848, 1072] {
+                canvas::release();
+                shown(&mut layers, &mut st, &new_page(n, 8).0, s, fonts);
+                shown(&mut layers, &mut st, &candidates(false), s, fonts);
+                shown(&mut layers, &mut st, &candidates(true), s, fonts);
+            }
             let (mut cold, mut again, mut warm, mut c_cold, mut c_again, mut c_warm) = (vec![], vec![], vec![], vec![], vec![], vec![]);
-            let mut fresh = 0;
+            let (mut covered, mut c_covered, mut rasterized, mut c_rasterized, mut spots) = (vec![], vec![], 0, 0, 0);
+            let (mut fresh, mut c_fresh) = (0, 0);
             for _ in 0..9 {
                 canvas::release();
                 GATE.drop_all();
@@ -627,40 +1264,72 @@ pub mod tests {
                 let (t, ahead) = shown(&mut layers, &mut st, &a, s, fonts);
                 warm.push(t);
                 assert!(first == ahead, "the outlines made ahead draw what parsing did");
+                canvas::release();
+                GATE.drop_all();
+                warm_now(fonts, new.iter().copied());
+                spots = cover_now(&new);
+                shown(&mut layers, &mut st, &b, s, fonts);
+                let before = canvas::coverage_counts().2;
+                let (t, ahead) = shown(&mut layers, &mut st, &a, s, fonts);
+                rasterized = canvas::coverage_counts().2 - before;
+                covered.push(t);
+                assert!(first == ahead, "the coverage made ahead draws what rasterizing did");
 
                 canvas::release();
                 GATE.drop_all();
                 shown(&mut layers, &mut st, &candidates(false), s, fonts);
+                let before = canvas::coverage_counts().2;
                 c_cold.push(shown(&mut layers, &mut st, &candidates(true), s, fonts).0);
+                c_fresh = canvas::coverage_counts().2 - before;
                 shown(&mut layers, &mut st, &candidates(false), s, fonts);
                 c_again.push(shown(&mut layers, &mut st, &candidates(true), s, fonts).0);
                 canvas::release();
                 shown(&mut layers, &mut st, &candidates(false), s, fonts);
-                warm_now(fonts, candidates(true).ime[1].items.concat().chars());
+                warm_now(fonts, cands.iter().copied());
                 c_warm.push(shown(&mut layers, &mut st, &candidates(true), s, fonts).0);
+                canvas::release();
+                GATE.drop_all();
+                warm_now(fonts, cands.iter().copied());
+                cover_now(&cands);
+                shown(&mut layers, &mut st, &candidates(false), s, fonts);
+                let before = canvas::coverage_counts().2;
+                c_covered.push(shown(&mut layers, &mut st, &candidates(true), s, fonts).0);
+                c_rasterized = canvas::coverage_counts().2 - before;
             }
             println!(
-                "first_use_bench {w}x{h}@{s}: a page of {fresh} glyphs not drawn before: first {:.2} ms, again {:.2} ms, first with outlines ahead {:.2} ms; the first candidates: first {:.2} ms, again {:.2} ms, ahead {:.2} ms (medians of 9)",
+                "first_use_bench {w}x{h}@{s}: a page of {fresh} glyphs not drawn before: first {:.2} ms, again {:.2} ms, first with outlines ahead {:.2} ms, with coverage too {:.2} ms ({rasterized} glyphs rasterized, at {spots} spots); the first candidates: first {:.2} ms, again {:.2} ms, ahead {:.2} ms, with coverage too {:.2} ms ({c_rasterized} of {c_fresh} glyphs rasterized) (medians of 9)",
                 median(cold),
                 median(again),
                 median(warm),
+                median(covered),
                 median(c_cold),
                 median(c_again),
-                median(c_warm)
+                median(c_warm),
+                median(c_covered)
             );
+            GATE.drop_all();
+            for (face, chars) in jobs().into_iter().take(2) {
+                let f = fonts.face(Shown { face, han: Han::Sc });
+                chars.into_iter().for_each(|ch| assert!(GATE.outline_one(f, ch, false)));
+            }
+            let (t0, outlines) = (Instant::now(), GATE.bytes());
+            let n = cover_now(&parts()[0][..COVER]);
+            costs.push(format!("{w}x{h}@{s}: the {COVER} most used UI characters at {n} spots: {:.1} ms, {} KB (beside the UI's outlines, {} KB)", t0.elapsed().as_secs_f64() * 1000.0, (GATE.bytes() - outlines) / 1024, outlines / 1024));
         }
         GATE.drop_all();
         let t0 = Instant::now();
         let mut n = 0;
-        for (face, chars) in jobs() {
+        for (i, (face, chars)) in jobs().into_iter().enumerate() {
             let f = fonts.face(Shown { face, han: Han::Sc });
             for ch in chars {
-                assert!(GATE.outline_one(f, ch));
+                assert!(GATE.outline_one(f, ch, i == 2));
                 n += 1;
             }
         }
         let took = t0.elapsed().as_secs_f64() * 1000.0;
-        println!("first_use_bench: the whole warm-up, {n} glyphs: {took:.1} ms on one thread, {} KB kept ({} entries)", GATE.bytes() / 1024, GATE.kept.load(Ordering::Relaxed));
+        println!("first_use_bench: the whole warm-up's outlines, {n} glyphs: {took:.1} ms on one thread, {} KB kept ({} entries)", GATE.bytes() / 1024, GATE.kept.load(Ordering::Relaxed));
+        println!("first_use_bench: coverage made ahead, {}", costs.join("; "));
+        TEACHES.with(|t| t.set(false));
         reset(QUIET_MS, budget());
     }
 }
