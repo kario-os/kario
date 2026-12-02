@@ -1018,6 +1018,18 @@ The touchscreen is turned into keys ([10](10-keyboard-interaction-model.md) §2.
     - Stutters or lags while dragged: film it in slow motion with another phone, and note which drag (Back, a photo, a list).
     - Flung too far or not far enough, stopping too soon or too late, the line between springing back and going through wrong: note how it felt; the constants are in `paint/src/gesture.rs` (`FRICTION_MS`, `FLING`, `SETTLE_MS`).
     - Not following where it should (no `the renderer follows the finger` in the log): note which page, and those lines of the log.
+- Back from the right edge (an image built on 2026-12-01 or later, report 016 §2.6: users expect either edge to go back, as on current Android; [10](10-keyboard-interaction-model.md) §2.1; **not tried on a phone**): no Bluetooth keyboard; animations, the magnifier and colour filters as in the item above.
+  - Run:
+    - Back: open Settings from the main menu and tap 「蓝牙」 (Bluetooth). Drag slowly to the left from the right edge to half the screen's width, back to the edge, and lift after a pause (it springs back, still on Bluetooth); drag a finger's width out and lift (back on Settings). Tap 「蓝牙」 again and flick to the left from the right edge (back on Settings).
+    - Where the page does not follow the finger: pull the notification centre down from the status bar and swipe to the left from the right edge (back on standby).
+    - Other gestures: open a photo in the gallery, swipe to the left from the middle of the screen (the next one), and to the left from the right edge (back to the gallery's list); drag the Settings list up and down (it scrolls as ever).
+    - The keyboard: Settings › Accounts › Kario account, the full keyboard under the e-mail field. Tap P, L and Backspace once each (they type and delete, no Back; not OK: in the e-mail field it sends a code); slide off Backspace to the left (the keyboard stays up, the page too); swipe to the left from the right edge on the body above the keyboard (it puts the keyboard away first), and once more (Back).
+    - Look at `grep touch: /run/phone/shell.log`: one the renderer follows has a line `the renderer follows the finger: back drag …`, one the Shell tells `swipe -27 × +2 px in … ms from the body: Back` (negative to the left).
+  - Expect:
+    - dragged from the right the page goes left and the Settings list shows from the right under it (dimmed, moving out after the finger), the mirror image of a drag from the left; letting go, springing back and flinging as from the left;
+    - the right edge no harder to hit than the left: a thumb sliding in from the right side of the screen is enough (a finger coming down within 20 logical pixels of the right, about 5.6 mm on the 6T);
+    - no Back by mistake while turning photos or dragging lists; the keyboard's keys at the right type as ever.
+  - Record in this section, [10](10-keyboard-interaction-model.md) §2.1 and the **not tried on a phone** of [37](37-motion.md) §3 "Gesture-driven motion". Where a swipe from the right does not go back, note the page and what the log's line made of it (`→` means the finger came down further than 20 logical pixels from the right; the log has no starting point); where the right edge is too wide or too narrow (Back by mistake, or hard to hit), note which hand; the edge's width is `touchEdge` in `shell/touch.go` and `EDGE` in `paint/src/gesture.rs`, changed together.
 - Don't: test in the chroot with Nura's display manager still running (its UI reads the touchscreen too; `setup` stops it); test one problem with the Bluetooth keyboard's keys and touches mixed (which of them did it is then unclear).
 
 ### 14.18 The alert slider: a sound switch (tried on the phone in reports 008 and 009)

@@ -10303,6 +10303,34 @@ sku-touch off
 key f4
 at sys.idle
 
+== 返回跟着手指：从右边缘（触摸手机）：只有触摸屏的手机上，从右边缘往左拖也是返回（像现在的安卓）：渲染器让这一页跟着手指往左走、从右边露出返回去的那一页，拖得短、慢慢松手就弹回来，拖过一段再松手就回去；通知中心里渲染器不跟着手指走，Shell 松手时认出从右边缘往左划，也回到待机界面
+require-touch
+require-drag
+sku-touch on
+key f4
+at sys.idle
+appstop com.phone.settings
+type /
+type 设置
+key enter
+at root
+touch tap row 移动网络
+at g.mobile 8000
+touch swipe -2 50% -22 50% 700
+sleep 500
+at g.mobile
+touch swipe -2 50% -80 50% 700
+at root
+key f4
+at sys.idle
+key up
+at sys.notifs
+touch swipe -15 120 -42 122
+at sys.idle
+sku-touch off
+key f4
+at sys.idle
+
 == 列表甩出去（触摸手机）：只有触摸屏的手机上，在设置的列表上往上快快地一甩，松手后列表接着滚、慢慢停下（渲染器自己算，按手指离开时的速度和摩擦），焦点留在看得见的一行上：拖的那一段露不出来的「更多设置」滚进了屏幕
 require-touch
 require-drag

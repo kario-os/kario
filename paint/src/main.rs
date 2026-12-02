@@ -3749,6 +3749,36 @@ mod tests {
         assert_eq!(said(&played(&mut r, &slow(60.0, 200.0, 100.0), 400)), inside);
     }
 
+    // From the right edge the same, mirrored: a finger dragging left takes
+    // the page, a short way goes back, past the Shell's swipe it goes
+    // through, flung back towards the edge it stays; one from further in is
+    // the Shell's. The edge is the frame's: with Large text's zoom fewer
+    // logical pixels wide.
+    #[test]
+    fn a_page_dragged_from_the_right_edge_goes_back_past_a_swipe() {
+        let Some(fonts) = fonts() else {
+            eprintln!("no fonts: skipped");
+            return;
+        };
+        let mut r = headless(fonts);
+        let mut page = serde_json::json!({"t": "frame", "screen": "t/b", "title": "B", "body": [{"kind": "item", "title": "One"}],
+            "drag": {"back": {"screen": "t/a", "title": "A", "body": [{"kind": "item", "title": "Two"}]}}});
+        r.handle(Event::Line(page.to_string()));
+        let w = LIVE.0 as f32;
+        let edge = |to: f32| -> Vec<(u64, f32, f32)> { (0..=5).map(|k| (k * 20, w - 4.0 + (to - w + 4.0) * k as f32 / 5.0, 100.0)).collect() };
+        assert_eq!(said(&played(&mut r, &edge(w - 40.0), 300)), ["touch down", "touch move", "back start 1", "back commit 1"], "36 px");
+        assert_eq!(said(&played(&mut r, &edge(w - 20.0), 300)), ["touch down", "touch move", "touch move", "back start 2", "back cancel 2"], "16 px");
+        let mut back = edge(w - 100.0);
+        back.extend((1..=3).map(|k| (200 + k * 10, w - 100.0 + 20.0 * k as f32, 100.0)));
+        assert_eq!(said(&played(&mut r, &back, 232)), ["touch down", "back start 3", "back cancel 3"], "flung back");
+        let inside: Vec<String> = ["touch down"].into_iter().chain(["touch move"; 10]).chain(["touch up"]).map(String::from).collect();
+        assert_eq!(said(&played(&mut r, &slow(w - 60.0, w - 200.0, 100.0), 400)), inside, "from further in");
+        page["zoom"] = serde_json::json!(1.2);
+        r.handle(Event::Line(page.to_string()));
+        let lw = w / 1.2;
+        assert_eq!(said(&played(&mut r, &slow(lw - 4.0, lw - 60.0, 100.0), 400)), ["touch down", "touch move", "back start 4", "back commit 4"], "Large text");
+    }
+
     // A list flung by the Shell's finger: the renderer scrolls it, telling
     // the Shell where; with no panel it stops at once where the fling would
     // have, and the body stays there until the Shell's frame shows it so.
@@ -4050,6 +4080,50 @@ mod tests {
         let msgs: Vec<serde_json::Value> = run.sent.iter().filter(|(_, m)| m["t"] == "drag" || m["t"] == "touch").map(|(_, m)| m.clone()).collect();
         assert_eq!(said(&msgs), ["touch down", "back start 1", "back commit 1"]);
         // Its last step is that page already: the panel may show nothing new.
+        let want = drawn(fonts, &gone);
+        assert!(run.shown.iter().filter(|(t, _)| *t > shell).all(|(_, p)| *p == want), "the Shell's frame as it is, no pop");
+        assert!(run.shown.last().is_some_and(|(_, p)| *p == want), "it ends on the page Back went to");
+    }
+
+    // From the right edge the same, mirrored: the page goes left with the
+    // finger, the page Back shows under it coming in from a third of the
+    // way right, darker; let go, it slides on off to the left, and the
+    // Shell's frame of the page under it shows as it is.
+    #[test]
+    fn a_page_dragged_from_the_right_edge_shows_where_back_goes() {
+        timed(a_page_dragged_from_the_right_edge_shows_where_back_goes_once)
+    }
+
+    fn a_page_dragged_from_the_right_edge_shows_where_back_goes_once() {
+        let Some(fonts) = fonts() else {
+            eprintln!("no fonts: skipped");
+            return;
+        };
+        let (red, green) = (rgba(RED), rgba(GREEN));
+        let back = serde_json::json!({"screen": "t/a", "title": "A", "body": [{"kind": "image", "image": solid(GREEN)}]});
+        let page = serde_json::json!({"t": "frame", "screen": "t/b", "title": "B", "body": [{"kind": "image", "image": solid(RED)}], "drag": {"back": back}});
+        let (y, a, b) = spot(&drawn(fonts, &page), red);
+        let (fy, w) = (y as f32, LIVE.0 as usize);
+        let x0 = w as f32 - 4.0;
+        let m0 = perf::mono();
+        let mut feed = vec![(0, Event::Line(page.to_string())), finger(m0, 300, 1, touch::Phase::Down, x0, fy)];
+        feed.extend((1..=8u64).map(|k| finger(m0, 300 + 16 * k, 1, touch::Phase::Move, x0 - 12.0 * k as f32, fy)));
+        feed.push(finger(m0, 530, 1, touch::Phase::Up, x0 - 96.0, fy));
+        let mut gone = serde_json::json!({"t": "frame", "screen": "t/a", "title": "A", "body": [{"kind": "image", "image": solid(GREEN)}], "drag": {"done": 1}});
+        gone["transition"] = serde_json::json!({"kind": "pop", "n": 1});
+        feed.push((900, Event::Line(gone.to_string())));
+        let run = live(fonts, feed, "", |_| {});
+        let (up, shell) = (run.fed[10], run.fed[11]);
+        let red_end = |p: &[u8]| row_of(p, y).iter().rposition(|c| *c == red);
+        let rest = &run.shown.iter().rfind(|(t, _)| *t <= up).unwrap().1;
+        assert_eq!((first_of(rest, y, red), red_end(rest)), (Some(a.saturating_sub(96)), Some(b - 96)), "the page where the finger is");
+        let under = row_of(rest, y);
+        assert!(under[w - 96..].iter().all(|c| *c == dim(green)), "the page under it, darker: {:?}", &under[w - 96..]);
+        assert_eq!(under.iter().position(|c| *c == dim(green)), Some(w - 96), "under it from the page's right edge on");
+        let slid: Vec<usize> = run.shown.iter().filter(|(t, _)| *t > up && *t < shell).filter_map(|(_, p)| red_end(p)).collect();
+        assert!(slid.windows(2).all(|w| w[1] <= w[0]) && slid.len() >= 3, "it slides on off to the left: {slid:?}");
+        let msgs: Vec<serde_json::Value> = run.sent.iter().filter(|(_, m)| m["t"] == "drag" || m["t"] == "touch").map(|(_, m)| m.clone()).collect();
+        assert_eq!(said(&msgs), ["touch down", "back start 1", "back commit 1"]);
         let want = drawn(fonts, &gone);
         assert!(run.shown.iter().filter(|(t, _)| *t > shell).all(|(_, p)| *p == want), "the Shell's frame as it is, no pop");
         assert!(run.shown.last().is_some_and(|(_, p)| *p == want), "it ends on the page Back went to");

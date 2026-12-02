@@ -1,15 +1,15 @@
 //! The renderer following a finger itself (feature "drag",
 //! 23-renderer-protocol.md §3 and §4; 37-motion.md §5 item 12). Where the frame
 //! offers it (`drag`), a finger past the slop is taken from the Shell:
-//! dragged right from the left edge, the page goes with it over the page
-//! Back shows; dragged sideways on an image, the image beside comes in next
-//! to it; dragged up or down, the body scrolls. Each moves with the finger
-//! every period of the panel, with no frame from the Shell; let go, the page
-//! settles from the finger's speed, through or back (gesture.rs), the body
-//! flung scrolls on, and a finger coming down meanwhile catches either
-//! where it is. The Shell hears when a gesture is taken, and when it goes
-//! through (it changes once, then) or ends; until its frame of the page
-//! gone to comes, that page's picture stays.
+//! dragged in from the left or the right edge, the page goes with it over
+//! the page Back shows; dragged sideways on an image, the image beside
+//! comes in next to it; dragged up or down, the body scrolls. Each moves
+//! with the finger every period of the panel, with no frame from the
+//! Shell; let go, the page settles from the finger's speed, through or
+//! back (gesture.rs), the body flung scrolls on, and a finger coming down
+//! meanwhile catches either where it is. The Shell hears when a gesture
+//! is taken, and when it goes through (it changes once, then) or ends;
+//! until its frame of the page gone to comes, that page's picture stays.
 
 use std::time::{Duration, Instant};
 
@@ -59,10 +59,12 @@ enum Took {
     Dropped,
 }
 
-/// What the frame lets a finger that came down there drag.
+/// What the frame lets a finger that came down there drag: `back` the way
+/// Back is dragged from the edge it came down at (1.0 to the right from
+/// the left edge, -1.0 to the left from the right edge, 0.0 none).
 #[derive(Clone, Copy, Default, Debug)]
 struct Offer {
-    back: bool,
+    back: f32,
     prev: bool,
     next: bool,
     scroll: bool,
@@ -187,8 +189,14 @@ impl Renderer {
         let body = matches!(hit, paint::Hit::Body(s, _) if *s == self.current.screen);
         let pages = self.pages_move();
         let side = d.side.as_ref().filter(|_| pages && body);
+        let back = match () {
+            _ if !pages || d.back.is_none() => 0.0,
+            _ if x < gesture::EDGE => 1.0,
+            _ if x >= self.logical_width() - gesture::EDGE => -1.0,
+            _ => 0.0,
+        };
         Offer {
-            back: pages && d.back.is_some() && x < gesture::EDGE,
+            back,
             prev: side.is_some_and(|s| s.prev.is_some()),
             next: side.is_some_and(|s| s.next.is_some()),
             scroll: d.scroll && body && self.current.motion != "off" && paint::scroll_room(&self.state).0 > 0.0,
@@ -240,9 +248,11 @@ impl Renderer {
         }
         f.offer = hit.map_or_else(Offer::default, |h| self.offer(x, h));
         // Drawn now, while the finger is still within the slop.
-        if f.offer.back {
+        if f.offer.back != 0.0 {
             f.under = self.back_page();
-            f.offer.back = f.under.is_some();
+            if f.under.is_none() {
+                f.offer.back = 0.0;
+            }
         }
         self.finger = Some(f);
         if caught {
@@ -278,7 +288,7 @@ impl Renderer {
                 let o = f.offer;
                 let sideways = dy.abs() < dx.abs();
                 let kind = match () {
-                    _ if sideways && o.back && dx > 0.0 => Some(Kind::Back),
+                    _ if sideways && dx * o.back > 0.0 => Some(Kind::Back),
                     _ if sideways && (dx > 0.0 && o.prev || dx < 0.0 && o.next) => Some(Kind::Side),
                     _ if !sideways && o.scroll => Some(Kind::Scroll),
                     _ => None,
@@ -321,7 +331,7 @@ impl Renderer {
                     (Kind::Back, Some(under)) => {
                         let mut dim = spare(&mut self.spare, under.data().len());
                         crate::motion::dimmed(&mut dim, under.data());
-                        (Pics::Back { under, dim }, 0.0, 1.0, paint::page_rows(&self.state, s))
+                        (Pics::Back { under, dim }, offer.back.min(0.0), offer.back.max(0.0), paint::page_rows(&self.state, s))
                     }
                     _ => (
                         Pics::Side { prev: None, next: None, tried: [false; 2] },

@@ -458,6 +458,94 @@ func TestTouchEdgeSwipeIsBackEverywhere(t *testing.T) {
 	until(t, r.c, "out of the notification centre", func() bool { return r.c.current().top().S.ID != "sys.notifs" })
 }
 
+// On a phone whose SKU has a touchscreen a swipe to the left from the right
+// edge is Back too, as on Android (report 016 §2.6): within touchEdge of
+// the frame's width as the renderer draws it (Large text: fewer logical
+// pixels), on a row that binds → and in a text field (no caret drag) too;
+// not from the on-screen keypad or its candidate rows, whose keys there a
+// finger slides off, nor on a keyboard phone's SKU, where it is → as before.
+func TestTouchRightEdgeSwipeIsBack(t *testing.T) {
+	if !alone(t) {
+		return
+	}
+	r := newTouchRig(t, "touch")
+	_ = r.c.onLoop(func() error {
+		r.c.screenDev = Device{Width: 480, Height: 640, Scale: 2}
+		r.c.SetTouchSKU(true)
+		return nil
+	})
+	swipe := func(hit TouchHit, x0, x1 float64) {
+		t.Helper()
+		r.say("down", x0, 60, &hit)
+		r.say("move", (x0+x1)/2, 61, nil)
+		r.say("up", x1, 63, nil)
+		r.idle()
+	}
+	onList := func(what string) {
+		t.Helper()
+		until(t, r.c, what, func() bool { return title(r.a) == "List" })
+		r.drawn()
+	}
+	stays := func(want, what string) {
+		t.Helper()
+		var got string
+		_ = r.c.onLoop(func() error { got = title(r.a); return nil })
+		if got != want {
+			t.Fatalf("%s: on %q", what, got)
+		}
+	}
+	detail := ui.Screen{ID: "detail", Title: "Detail", Body: []ui.Node{{Kind: ui.KindText, Text: "Words"}}}
+	r.push(detail)
+	swipe(TouchHit{Area: "body", Screen: r.screen()}, 232, 196)
+	onList("back on the list from the right edge")
+
+	player := ui.Screen{ID: "player", Title: "Player", Body: []ui.Node{{Kind: ui.KindItem, ID: "p", Title: "Song",
+		Actions: []ui.Action{{ID: "open", Label: "Open", Primary: true}, {ID: "prev", Label: "Previous", Key: "left"}, {ID: "next", Label: "Next", Key: "right"}}}}}
+	r.push(player)
+	swipe(r.row(0), 200, 150)
+	r.action("p next")
+	swipe(r.row(0), 236, 190)
+	onList("back on the list from a row binding →")
+	r.noAction()
+
+	r.push(detail)
+	for _, hit := range []TouchHit{{Area: "keypad", Key: "backspace"}, {Area: "ime", Row: 0}} {
+		swipe(hit, 236, 190)
+		stays("Detail", "a swipe from the right edge on the "+hit.Area)
+	}
+	swipe(TouchHit{Area: "body", Screen: r.screen()}, 196, 150)
+	stays("Detail", "a swipe from 44 px in")
+	_ = r.c.onLoop(func() error { r.c.settings.LargeText = true; return nil })
+	swipe(TouchHit{Area: "body", Screen: r.screen()}, 196, 150)
+	onList("back on the list from the right edge of a Large text frame, 200 px wide")
+	_ = r.c.onLoop(func() error { r.c.settings.LargeText = false; return nil })
+
+	form := ui.Screen{ID: "form", Title: "Form", Body: []ui.Node{{Kind: ui.KindInput, ID: "q", Placeholder: "Search"}}}
+	r.push(form)
+	var v *View
+	until(t, r.c, "the text typed", func() bool {
+		v = r.c.current().top()
+		v.setText("q", v.edit("q"), []rune("hello"), 5)
+		return v.focus == "q" && v.edit("q").caret == 5
+	})
+	field := TouchHit{Area: "body", Screen: r.screen(), Node: ip(0), Tile: ip(0)}
+	r.say("down", 232, 60, &field)
+	r.say("move", 220, 61, nil)
+	r.say("up", 196, 62, nil)
+	r.idle()
+	var caret int
+	_ = r.c.onLoop(func() error { caret = v.edit("q").caret; return nil })
+	if caret != 5 {
+		t.Fatalf("a swipe from the right edge in a field moved its caret to %d", caret)
+	}
+
+	_ = r.c.onLoop(func() error { r.c.SetTouchSKU(false); return nil })
+	r.push(player)
+	swipe(r.row(0), 236, 190)
+	r.action("p next")
+	stays("Player", "a keyboard phone's swipe from the right edge")
+}
+
 // A finger dragged down from the status bar pulls the notification centre
 // down, which comes in from the top; one dragged up on it, its list at
 // the end, pushes it back up (Back). A shorter drag, a drag up on a list
@@ -1240,6 +1328,62 @@ func TestTouchPullStepsOnPhonePaint(t *testing.T) {
 		step("touch", "swipe 120 160 120 100")
 		step("at", "sys.idle")
 	}
+}
+
+// The selftest's swipes from the right edge on phone-paint, on a touch
+// phone: an app's page opened from the main menu, dragged in from the
+// right edge 20 px and let go slowly, springs back (the renderer follows
+// the finger, the menu under it); 78 px goes back to the menu. With the
+// on-screen keyboard up, where the renderer offers no Back and the Shell
+// tells the swipe, one from Backspace at that edge leaves it up and one
+// from the body above it is Back, which puts it away.
+func TestTouchRightEdgeStepsOnPhonePaint(t *testing.T) {
+	if !alone(t) {
+		return
+	}
+	form := ui.Screen{ID: "form", Title: "Form", Body: []ui.Node{{Kind: ui.KindItem, ID: "x", Title: "Row", Actions: []ui.Action{{ID: "open", Label: "Open", Primary: true}}},
+		{Kind: ui.KindInput, ID: "q", Placeholder: "Search"}}}
+	r, step, _ := appSteps(t, form, prebuilt.Paint(t), "--headless", "--snap-dir", t.TempDir())
+	c := r.C
+	step("sku-touch", "on")
+	step("key", "f4")
+	step("at", "sys.idle")
+	step("touch", "tap 50% -6")
+	step("at", "sys.menu")
+	step("key", "enter")
+	step("at", "test.form/form")
+	step("touch", "swipe -2 50% -22 50% 700")
+	step("sleep", "500")
+	step("at", "test.form/form")
+	step("touch", "swipe -2 50% -80 50% 700")
+	step("at", "sys.menu")
+	went := c.drag.done
+	if p := c.drag.pending; p != nil {
+		went = p.n
+	}
+	if went != 2 {
+		t.Fatalf("drag %d went through, not the renderer's second one", went)
+	}
+
+	step("key", "enter")
+	step("at", "test.form/form")
+	step("buttons-only", "on")
+	step("keypad", "t9")
+	step("key", "down")
+	step("soft-keypad", "qwerty")
+	at, err := r.keyAt("backspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := r.touchSize(); at[0] < w-touchEdge*2 {
+		t.Fatalf("Backspace at %v, not at the right edge of %v", at, w)
+	}
+	step("touch", fmt.Sprintf("swipe -4 %.0f -60 %.0f 300", at[1], at[1]))
+	step("soft-keypad", "qwerty")
+	step("at", "test.form/form")
+	step("touch", "swipe -2 60 -60 60 300")
+	step("soft-keypad", "none")
+	step("at", "test.form/form")
 }
 
 // A flick the touch step plays carries each phase's time in the gesture:

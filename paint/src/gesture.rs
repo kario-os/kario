@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use crate::motion;
 
 /// The Shell's gesture distances (shell/touch.go's touchSlop, touchEdge,
-/// touchSwipe): a finger that moves no further is still a tap; a swipe to
-/// the right from this close to the left edge is Back; a Back dragged
-/// this far goes through however slowly.
+/// touchSwipe): a finger that moves no further is still a tap; a swipe
+/// inwards from this close to the left or the right edge is Back; a Back
+/// dragged this far goes through however slowly.
 pub const SLOP: f32 = 8.0;
 pub const EDGE: f32 = 20.0;
 pub const SWIPE: f32 = 24.0;
@@ -208,23 +208,26 @@ impl Fling {
     }
 }
 
-/// A step of Back dragged `x` of the way (0 to 1): in rows top..bottom the
-/// page dragged slides right by x of the width over the page Back shows
-/// (`under`; `dim` the same darker, as under a pop), which comes in from a
-/// third of the way left, as a pop at that progress (motion::slide); the
-/// rest (the status bar, the soft keys) is the dragged page's until the
-/// Shell's frame of Back comes.
+/// A step of Back dragged `x` of the way (0 to 1 from the left edge, 0 to
+/// -1 from the right): in rows top..bottom the page dragged slides by x of
+/// the width (to the right positive) over the page Back shows (`under`;
+/// `dim` the same darker, as under a pop), which comes in from a third of
+/// the way out on the side the finger came from, as a pop at that
+/// progress (motion::slide), mirrored from the right; the rest (the status
+/// bar, the soft keys) is the dragged page's until the Shell's frame of
+/// Back comes.
 #[allow(clippy::too_many_arguments)]
 pub fn back_step(out: &mut [u8], page: &[u8], under: &[u8], dim: &[u8], width: usize, top: usize, bottom: usize, x: f32) {
     let stride = width * 4;
-    let (ux, ox) = motion::offsets(motion::Kind::Pop, x, width);
+    let (ux, ox) = motion::offsets(motion::Kind::Pop, x.abs(), width);
+    let (ux, ox) = if x < 0.0 { (-ux, -ox) } else { (ux, ox) };
     for y in 0..out.len() / stride {
         let r = y * stride..(y + 1) * stride;
         if y < top || y >= bottom {
             out[r.clone()].copy_from_slice(&page[r]);
             continue;
         }
-        let shade = if x < 1.0 { &dim[r.clone()] } else { &under[r.clone()] };
+        let shade = if x.abs() < 1.0 { &dim[r.clone()] } else { &under[r.clone()] };
         motion::row(&mut out[r.clone()], shade, ux, &page[r.clone()], ox, &under[r]);
     }
 }
@@ -387,6 +390,30 @@ mod tests {
         back_step(&mut out, &page, &under, &dim, w, 2, 8, 1.0);
         let px = |y: usize, x: usize| out[(y * w + x) * 4];
         assert_eq!((px(5, 0), px(5, 89), px(0, 0)), (100, 100, 200));
+    }
+
+    // Back dragged from the right edge is the same mirrored: the page's
+    // right edge where the finger took it, the page under it (each column
+    // its number here) a third of the way in from the right, where from
+    // the left it is a third of the way in from the left; all the way, the
+    // page under it in place, undimmed.
+    #[test]
+    fn a_back_step_from_the_right_is_a_pop_mirrored() {
+        let (w, h) = (90, 10);
+        let page = solid(w, h, 200);
+        let under: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, 0, 0, 255]).collect();
+        let mut dim = Vec::new();
+        motion::dimmed(&mut dim, &under);
+        let d = |c: u32| ((c * 184) >> 8) as u8;
+        let mut out = vec![0; w * h * 4];
+        let px = |o: &[u8], y: usize, x: usize| o[(y * w + x) * 4];
+        back_step(&mut out, &page, &under, &dim, w, 2, 8, 0.5);
+        assert_eq!((px(&out, 5, 30), px(&out, 5, 44), px(&out, 5, 45)), (d(45), d(59), 200), "from the left");
+        back_step(&mut out, &page, &under, &dim, w, 2, 8, -0.5);
+        assert_eq!((px(&out, 5, 44), px(&out, 5, 45), px(&out, 5, 60)), (200, d(30), d(45)), "from the right");
+        assert_eq!((px(&out, 0, 80), px(&out, 9, 80)), (200, 200), "the bars are the dragged page's");
+        back_step(&mut out, &page, &under, &dim, w, 2, 8, -1.0);
+        assert!((0..w).all(|x| px(&out, 5, x) == x as u8), "all the way: the page under it");
     }
 
     // An image dragged sideways: the page moves with the finger and the one

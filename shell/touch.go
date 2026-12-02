@@ -20,7 +20,7 @@ import (
 //     there and presses OK (an input field takes the focus only);
 //   - a tap on the soft keys' bar presses the soft key under it: Options,
 //     OK, the page's own key;
-//   - a tap on the title bar, or a swipe to the right from the left edge,
+//   - a tap on the title bar, or a swipe in from a side edge (backEdge),
 //     is Back (over a full-screen overlay too: the viewfinder);
 //   - a finger dragged up or down on the body scrolls it, the content
 //     following the finger, where it is taller than its area (dragScroll),
@@ -87,6 +87,9 @@ type touchState struct {
 	// ear: in a call it came down where a cheek may (touchAtEar): it
 	// presses nothing, held still it may wake touch (callHeldUp).
 	ear bool
+	// edge: it came down at a side edge, the way a swipe from there that
+	// is Back goes (backEdge: 1 to the right, -1 to the left); 0 at none.
+	edge float64
 }
 
 // touchScroll is a body a drag scrolls: from the offset it showed at the
@@ -125,9 +128,9 @@ const (
 	// touchStep: how far a finger is dragged for each step of the focus,
 	// about a list's row.
 	touchStep = 24.0
-	// touchEdge: a swipe to the right starting this close to the left edge
-	// is Back. A finger coming in from the side is first felt with the
-	// middle of its tip a few millimetres in (5.6 mm here on the 6T).
+	// touchEdge: a swipe inwards starting this close to a side edge is
+	// Back (backEdge). A finger coming in from the side is first felt with
+	// the middle of its tip a few millimetres in (5.6 mm here on the 6T).
 	touchEdge = 20.0
 	// touchSwipe: how far a finger goes sideways for a swipe, further than
 	// up or down; the drag was sideways from the start (past touchSlop).
@@ -222,11 +225,46 @@ func (c *Core) touchDown(x, y float64, hit *TouchHit, at time.Time) {
 		return
 	}
 	c.callTouched()
-	c.touch = touchState{n: n, down: true, at: at, x0: x, y0: y, hit: *hit, top: top}
+	c.touch = touchState{n: n, down: true, at: at, x0: x, y0: y, hit: *hit, top: top, edge: c.backEdge(x, hit)}
 	if top == nil && hit.Area == "body" {
 		c.touch.scroll = c.dragScroll(hit.Screen)
 	}
 	time.AfterFunc(c.touchLong(), func() { c.Post(func() { c.touchHeld(n) }) })
+}
+
+// backEdge is the way a swipe from a finger coming down at x on hit is
+// Back: 1 (to the right) within touchEdge of the left edge; -1 (to the
+// left) within touchEdge of the right edge on a phone whose SKU has a
+// touchscreen, as on Android, but not on the on-screen keypad or its
+// candidate rows, whose keys there (P, L, Backspace, OK) a finger slides
+// off to the left (Android's keyboards delete words so); 0 elsewhere.
+func (c *Core) backEdge(x float64, hit *TouchHit) float64 {
+	w := c.touchWidth()
+	switch {
+	case x < touchEdge:
+		return 1
+	case w > 0 && x >= w-touchEdge && c.touchSKU() && hit.Area != "keypad" && hit.Area != "ime":
+		return -1
+	}
+	return 0
+}
+
+// touchWidth is the frame's width in the logical pixels touches are said
+// in: the renderer's display over its scale, and Large text's zoom; 0
+// while no width is known.
+func (c *Core) touchWidth() float64 {
+	d := c.screenDev
+	if d.Width <= 0 {
+		return 0
+	}
+	s := d.Scale
+	if s <= 0 {
+		s = 1
+	}
+	if c.settings.LargeText {
+		s *= largeTextZoom
+	}
+	return float64(d.Width) / s
 }
 
 // dragScroll is the body of screen, the page on top, as the renderer last
@@ -265,7 +303,7 @@ func (c *Core) touchMove(x, y float64) {
 			return
 		}
 		t.moved, t.vertical = true, math.Abs(dy) > math.Abs(dx)
-		t.caret = !t.vertical && t.top == nil && t.hit.Area == "body" && t.x0 >= touchEdge && c.caretField()
+		t.caret = !t.vertical && t.top == nil && t.hit.Area == "body" && t.edge == 0 && c.caretField()
 	}
 	if t.caret {
 		c.touchSteps(t, int(dx/touchCaret), KeyRight, KeyLeft)
@@ -372,7 +410,7 @@ func (c *Core) touchUp(x, y float64, at time.Time) {
 	default:
 		what := ""
 		switch {
-		case t.x0 < touchEdge && dx >= touchSwipe && dx > math.Abs(dy):
+		case t.edge != 0 && dx*t.edge >= touchSwipe && math.Abs(dx) > math.Abs(dy):
 			what = "Back"
 			c.touchKey(KeyEsc, t)
 		case c.touchSeek(t, x):
