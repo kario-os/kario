@@ -25,6 +25,11 @@ struct view {
     GHashTable *choosers; /* id -> WebKitFileChooserRequest */
     int next_ask;
     gint64 crashes[3]; /* when the web process last ended, newest first */
+    /* The web process ended and no frame has come since, so the surface
+     * still holds the dead page: why ("" once the user loads again), NULL
+     * otherwise. */
+    char *crash;
+    char *lost;          /* the address of a page whose web process ended before it committed, NULL otherwise */
     char *error;         /* why the page did not load (its error page is shown), NULL otherwise */
     gboolean error_next; /* the next load to start is that error page */
 };

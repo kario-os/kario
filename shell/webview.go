@@ -110,6 +110,10 @@ type webView struct {
 	// err: the page did not load and the view shows why (phone-webview's
 	// error page), "" otherwise.
 	err string
+	// crashed: the page's web process ended and its last frame is of the
+	// dead page, so the node shows err (or that the page is opening) in
+	// its place until phone-webview says a new frame came.
+	crashed bool
 	// answered: phone-webview has sent something of this view (a surface,
 	// a state, a frame) since it was opened.
 	answered bool
@@ -153,6 +157,7 @@ type webMsg struct {
 	Default    string    `json:"default"`
 	Sites      []webSite `json:"sites"`
 	Error      string    `json:"error"`
+	Crashed    bool      `json:"crashed"`
 }
 
 // webWant is a web node the last frame showed.
@@ -214,6 +219,15 @@ func (c *Core) webMemory() int64 {
 		return 384 << 20
 	}
 	return 512 << 20
+}
+
+// webArgs are phone-webview's options for this phone (but the blocker's).
+func (c *Core) webArgs(gpu bool) []string {
+	args := []string{"--memory-limit", fmt.Sprint(c.webMemory() * 6 / 10 >> 20), "--cache-model", c.webCache()}
+	if gpu {
+		args = append(args, "--gpu")
+	}
+	return args
 }
 
 // webCache is WebKit's cache model by memory tier: none on the smallest
@@ -306,10 +320,7 @@ func (c *Core) startWebProc(a *App) (*webProc, error) {
 		_ = os.MkdirAll(filepath.Join(data, d), 0o700)
 	}
 	mem, gpu := c.webMemory(), c.webGPU()
-	args := []string{"--memory-limit", fmt.Sprint(mem * 6 / 10 >> 20), "--cache-model", c.webCache()}
-	if gpu {
-		args = append(args, "--gpu")
-	}
+	args := c.webArgs(gpu)
 	if rules, ok := c.webBlockRules(a); ok {
 		args = append(args, "--block", rules)
 	}
@@ -322,10 +333,7 @@ func (c *Core) startWebProc(a *App) (*webProc, error) {
 	} else {
 		cmd = exec.Command(exe, args...)
 	}
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8", "PHONE_LANG=" + tr.Lang(), "TZ=" + c.zoneName(), "HOME=" + data,
-		"XDG_CACHE_HOME=" + filepath.Join(data, "cache"), "XDG_DATA_HOME=" + filepath.Join(data, "data"),
-		"XDG_CONFIG_HOME=" + filepath.Join(data, "config"), "XDG_RUNTIME_DIR=" + filepath.Join(data, "run"),
-		"TMPDIR=" + filepath.Join(data, "tmp")}
+	cmd.Env = webEnv(data, tr.Lang(), c.zoneName())
 	cmd.ExtraFiles = []*os.File{child}
 	if lf, err := os.OpenFile(c.webLog(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
 		fmt.Fprintf(lf, "== %s %s: %s %s\n", c.now().Format(time.DateTime), a.M.ID, exe, strings.Join(args, " "))
@@ -428,8 +436,7 @@ func (c *Core) webCommand(a *App, exe, data string, args []string, gpu bool) (*e
 	if err := c.kernelRefusal(); err != nil {
 		return nil, err
 	}
-	p := sandbox.Policy{DataDir: data, Code: []string{"/usr", "/lib", "/lib64", "/bin", "/sbin"},
-		ReadOnly: readOnly(c.netAllowed(a)), Net: c.netAllowed(a), GPU: gpu}
+	p := webPolicy(data, c.netAllowed(a), gpu)
 	attr := &syscall.SysProcAttr{}
 	if c.Sandboxed() {
 		uid, err := c.appUID(a.M.ID + "/web")
@@ -449,10 +456,7 @@ func (c *Core) webCommand(a *App, exe, data string, args []string, gpu bool) (*e
 			return nil, err
 		}
 		p.UID, p.Namespaces = uid, true
-		attr.Cloneflags = syscall.CLONE_NEWNS | syscall.CLONE_NEWPID | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS
-		if !p.Net {
-			attr.Cloneflags |= syscall.CLONE_NEWNET
-		}
+		attr.Cloneflags = webCloneflags(p.Net)
 		if err := c.applyNetPolicy(); err != nil {
 			c.log.Printf("traffic: %v", err)
 		}
@@ -461,6 +465,32 @@ func (c *Core) webCommand(a *App, exe, data string, args []string, gpu bool) (*e
 	cmd := exec.Command(launcher, append([]string{string(raw), exe}, args...)...)
 	cmd.SysProcAttr = attr
 	return cmd, nil
+}
+
+// webPolicy is the sandbox of an app's web process before its uid: its
+// data, the system's code, the app's network permission and with gpu the
+// render node.
+func webPolicy(data string, net, gpu bool) sandbox.Policy {
+	return sandbox.Policy{DataDir: data, Code: []string{"/usr", "/lib", "/lib64", "/bin", "/sbin"},
+		ReadOnly: readOnly(net), Net: net, GPU: gpu}
+}
+
+// webCloneflags are the namespaces a sandboxed web process starts in.
+func webCloneflags(net bool) uintptr {
+	f := uintptr(syscall.CLONE_NEWNS | syscall.CLONE_NEWPID | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS)
+	if !net {
+		f |= syscall.CLONE_NEWNET
+	}
+	return f
+}
+
+// webEnv is a web process's whole environment: its home, caches and
+// temporary files in its data.
+func webEnv(data, lang, zone string) []string {
+	return []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8", "PHONE_LANG=" + lang, "TZ=" + zone, "HOME=" + data,
+		"XDG_CACHE_HOME=" + filepath.Join(data, "cache"), "XDG_DATA_HOME=" + filepath.Join(data, "data"),
+		"XDG_CONFIG_HOME=" + filepath.Join(data, "config"), "XDG_RUNTIME_DIR=" + filepath.Join(data, "run"),
+		"TMPDIR=" + filepath.Join(data, "tmp")}
 }
 
 func chownTree(dir string, uid int) error {
@@ -567,7 +597,7 @@ func (c *Core) webMessage(p *webProc, m webMsg, file *os.File) {
 		page := m.URL != wv.url || m.Title != wv.title || m.Loading != wv.loading || m.CanBack != wv.canBack ||
 			m.CanForward != wv.canForward || m.Zoom != wv.zoom || m.Error != wv.err
 		wv.url, wv.title, wv.focus, wv.loading, wv.canBack = m.URL, m.Title, m.Focus, m.Loading, m.CanBack
-		wv.canForward, wv.zoom, wv.err = m.CanForward, m.Zoom, m.Error
+		wv.canForward, wv.zoom, wv.err, wv.crashed = m.CanForward, m.Zoom, m.Error, m.Crashed
 		wv.edit, wv.value = m.Edit, m.Value
 		if page {
 			c.webEventFor(wv)
@@ -779,7 +809,7 @@ func (c *Core) webFrameNode(n *ui.Node, v *View, fn *FrameNode) {
 	c.wantWeb[key] = webWant{a, n.Src}
 	fn.Kind, fn.Fill, fn.Waiting = ui.KindMedia, true, tr.T("Opening the web page…")
 	wv := c.webviews[key]
-	if wv == nil || wv.file == nil || wv.frames == 0 {
+	if wv == nil || wv.file == nil || wv.frames == 0 || wv.crashed {
 		if f := c.webFailed[a.M.ID]; wv == nil && f != nil {
 			fn.Waiting = f.why
 		} else if wv != nil && wv.err != "" {
@@ -941,6 +971,9 @@ func (c *Core) WebPainted() (bool, string) {
 		if wv.file == nil || wv.frames == 0 {
 			return false, key + " has sent no frame"
 		}
+		if wv.crashed {
+			return false, key + ": its web process ended: " + wv.err
+		}
 		if wv.view == nil {
 			s, err := media.OpenSurface(wv.file)
 			if err != nil {
@@ -1052,7 +1085,7 @@ func (c *Core) drawWeb(a *App, v *View, n *ui.Node, W int, focused bool) *cv.Can
 		if wv.url != "" {
 			addr = wv.url
 		}
-		if wv.loading || wv.frames == 0 {
+		if wv.loading || wv.frames == 0 || wv.crashed {
 			note = tr.T("Loading…")
 		}
 		if wv.err != "" {

@@ -68,7 +68,7 @@ PAINT_TAR := yocto/meta-phone/recipes-phone/phone-paint/files/phone-paint-src.ta
 TEL_TAR := yocto/meta-phone/recipes-phone/phone-telephonyd/files/phone-telephonyd-src.tar.gz
 CAPI_TAR := yocto/meta-phone/recipes-phone/phone-capi/files/phone-capi-src.tar.gz
 
-.PHONY: all build telephonyd capi lsp run preview selftest selftest-baselines pixel-baselines test license-check vendor doctor gomods src-conf paint gui gui-selftest skins renderer cts pixel-selftest webview-dev web-selftest yocto-src yocto-build yocto-selftest yocto-gui yocto-gui-gpu yocto-web-build yocto-bench yocto-stress yocto-run yocto-vnc sku-check bsp-fetch sku-gen sku ota-keys yocto-bundle yocto-ota-test yocto-ota-cut-test yocto-userdata-test yocto-super-test yocto-charger-test yocto-lastboot-test yocto-rescue-test yocto-ota-base yocto-ota-delta yocto-ota-release yocto-cloud-test mm-selftest publish clean
+.PHONY: all build telephonyd capi lsp run preview selftest selftest-baselines pixel-baselines test license-check vendor doctor gomods src-conf paint gui gui-selftest skins renderer cts pixel-selftest webview-dev web-selftest web-sandbox-test yocto-src yocto-build yocto-selftest yocto-gui yocto-gui-gpu yocto-web-build yocto-bench yocto-stress yocto-run yocto-vnc sku-check bsp-fetch sku-gen sku ota-keys yocto-bundle yocto-ota-test yocto-ota-cut-test yocto-userdata-test yocto-super-test yocto-charger-test yocto-lastboot-test yocto-rescue-test yocto-ota-base yocto-ota-delta yocto-ota-release yocto-cloud-test mm-selftest publish clean
 
 all: build
 
@@ -597,6 +597,16 @@ webview-dev:
 web-selftest: build renderer webview-dev
 	PHONE_WEBVIEW=$(CURDIR)/webview/podman-run.sh $(PREFIX)/bin/phone-shell --selftest \
 	    --gui $(RENDERER) --device bar-t9 --pixel-dir build/pixel-web
+
+# The web view in the Shell's sandbox on the OnePlus 6T's Mesa, without a
+# GPU (shell/websandbox_test.go, 39 §14.29).
+web-sandbox-test: webview-dev
+	podman build -q -t localhost/phone-webview-sandbox -f webview/sandbox.Containerfile webview >/dev/null
+	CGO_ENABLED=0 $(GO) build -o build/webview/phone-sandbox ./cmd/phone-sandbox
+	CGO_ENABLED=0 $(GO) test -c -o build/webview/shell.test ./shell
+	podman run --rm --network none --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt label=disable \
+	    -e PHONE_WEB_SANDBOX=/w -v $(CURDIR)/build/webview:/w:ro localhost/phone-webview-sandbox \
+	    /w/shell.test -test.run '^TestWebSandbox' -test.v
 
 yocto-build: yocto-src
 	$(KASCMD) build $(KASCONF)

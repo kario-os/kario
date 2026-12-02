@@ -40,6 +40,8 @@ static void make_surface(struct view *v) {
     send_with_fd(msg, v->surface_fd);
 }
 
+static void send_state(struct view *v);
+
 /* A frame from WebKit: XRGB/ARGB little endian into the slot not shown,
  * flip, then the frame number to the shell. WebKit starts the next frame
  * only after frame_complete, which comes after the message. */
@@ -76,21 +78,28 @@ static void on_shm_frame(void *data, struct wpe_fdo_shm_exported_buffer *buf) {
     snprintf(msg, sizeof msg, "{\"t\":\"frame\",\"view\":%d,\"seq\":%u}", v->id, v->seq);
     send_json(msg);
     wpe_view_backend_exportable_fdo_dispatch_frame_complete(v->exportable);
+    if (v->crash) {
+        g_free(v->crash);
+        v->crash = NULL;
+        send_state(v);
+    }
 }
 
 static void send_state(struct view *v) {
-    char *url = json_quote(webkit_web_view_get_uri(v->web));
+    const char *uri = webkit_web_view_get_uri(v->web);
+    char *url = json_quote(uri && *uri ? uri : v->lost);
     char *title = json_quote(webkit_web_view_get_title(v->web));
     char *focus = json_quote(v->focus);
     char *edit = json_quote(v->edit);
     char *value = json_quote(v->value);
-    char *error = json_quote(v->error);
+    char *error = json_quote(v->crash && *v->crash ? v->crash : v->error);
     char *msg = g_strdup_printf("{\"t\":\"state\",\"view\":%d,\"url\":%s,\"title\":%s,\"loading\":%s,\"focus\":%s,"
-                                "\"can_back\":%s,\"can_forward\":%s,\"zoom\":%.2f,\"edit\":%s,\"value\":%s,\"error\":%s}",
+                                "\"can_back\":%s,\"can_forward\":%s,\"zoom\":%.2f,\"edit\":%s,\"value\":%s,\"error\":%s%s}",
                                 v->id, url, title, webkit_web_view_is_loading(v->web) ? "true" : "false", focus,
                                 webkit_web_view_can_go_back(v->web) ? "true" : "false",
                                 webkit_web_view_can_go_forward(v->web) ? "true" : "false",
-                                webkit_web_view_get_zoom_level(v->web), edit, value, error);
+                                webkit_web_view_get_zoom_level(v->web), edit, value, error,
+                                v->crash ? ",\"crashed\":true" : "");
     send_json(msg);
     g_free(msg), g_free(url), g_free(title), g_free(focus), g_free(edit), g_free(value), g_free(error);
 }
@@ -377,6 +386,10 @@ static void error_page(struct view *v, const char *uri, const char *title, const
 static void on_load_changed(WebKitWebView *web, WebKitLoadEvent e, gpointer data) {
     (void)web;
     struct view *v = data;
+    if (e == WEBKIT_LOAD_COMMITTED) {
+        g_free(v->lost);
+        v->lost = NULL;
+    }
     if (e == WEBKIT_LOAD_FINISHED)
         fprintf(stderr, "phone-webview: view %d: load finished%s\n", v->id, v->error ? " (an error page)" : "");
     if (e != WEBKIT_LOAD_STARTED || !v->error)
@@ -471,7 +484,18 @@ static const char *termination_text(WebKitWebProcessTerminationReason r) {
     return "unknown reason";
 }
 
-/* A crashed or oversized web process: reload the page, but not in a loop. */
+/* A page that never committed has nothing to reload: WebKit would bring
+ * up an empty page instead. */
+static void reload(struct view *v) {
+    if (v->lost)
+        webkit_web_view_load_uri(v->web, v->lost);
+    else
+        webkit_web_view_reload(v->web);
+}
+
+/* A crashed or oversized web process: the shell shows why in place of the
+ * page, which reloads, but not in a loop. No error page: it would need a
+ * web process too, and one that dies as it starts would never show it. */
 static void on_terminated(WebKitWebView *web, WebKitWebProcessTerminationReason r, gpointer data) {
     struct view *v = data;
     gint64 now = g_get_monotonic_time();
@@ -479,10 +503,33 @@ static void on_terminated(WebKitWebView *web, WebKitWebProcessTerminationReason 
     memmove(v->crashes + 1, v->crashes, sizeof v->crashes - sizeof v->crashes[0]);
     v->crashes[0] = now;
     clear_focus(v);
-    if (v->crashes[2] && now - v->crashes[2] < 60 * G_USEC_PER_SEC)
-        error_page(v, webkit_web_view_get_uri(web), tr("This page crashed repeatedly"), tr("Reloading stopped."), termination_text(r));
+    gboolean again = v->crashes[2] && now - v->crashes[2] < 60 * G_USEC_PER_SEC;
+    const char *what = r == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT ? tr("This page used too much memory")
+                       : again                                       ? tr("This page crashed repeatedly")
+                                                                     : tr("This page crashed");
+    g_free(v->crash);
+    v->crash = g_strconcat(what, tr(": "), again ? tr("Reloading stopped.") : tr("Reloading it…"), NULL);
+    const char *uri = webkit_web_view_get_uri(web);
+    if (uri && !webkit_back_forward_list_get_current_item(webkit_web_view_get_back_forward_list(web))) {
+        char *lost = g_strdup(uri);
+        g_free(v->lost);
+        v->lost = lost;
+    }
+    if (again)
+        fprintf(stderr, "phone-webview: view %d: not reloaded: the web process ended 3 times within a minute\n", v->id);
     else
-        webkit_web_view_reload(web);
+        reload(v);
+    send_state(v);
+}
+
+/* The user loads again after a crash: no longer why, but the surface still
+ * holds the dead page until a frame comes. */
+static void crash_seen(struct view *v) {
+    if (v->crash && *v->crash) {
+        g_free(v->crash);
+        v->crash = g_strdup("");
+        send_state(v);
+    }
 }
 
 struct view *view_new(int id, int w, int h, double scale, WebKitWebContext *ctx, WebKitSettings *settings,
@@ -565,6 +612,8 @@ void view_free(struct view *v) {
     munmap(v->surface, v->surface_len);
     close(v->surface_fd);
     g_free(v->value);
+    g_free(v->crash);
+    g_free(v->lost);
     g_free(v->error);
     g_free(v);
 }
@@ -573,6 +622,9 @@ void view_open(struct view *v, const char *url) {
     if (!url || !(g_str_has_prefix(url, "http://") || g_str_has_prefix(url, "https://")))
         return;
     clear_focus(v);
+    crash_seen(v);
+    g_free(v->lost);
+    v->lost = NULL;
     webkit_web_view_load_uri(v->web, url);
 }
 
@@ -607,6 +659,7 @@ void view_key(struct view *v, const char *key) {
 void view_back(struct view *v) {
     if (webkit_web_view_can_go_back(v->web)) {
         clear_focus(v);
+        crash_seen(v);
         webkit_web_view_go_back(v->web);
     }
 }
@@ -757,10 +810,12 @@ void view_control(struct view *v, const char *op, const char *text, double value
     WebKitFindController *fc = webkit_web_view_get_find_controller(v->web);
     if (!strcmp(op, "reload")) {
         clear_focus(v);
-        webkit_web_view_reload(v->web);
+        crash_seen(v);
+        reload(v);
     } else if (!strcmp(op, "forward")) {
         if (webkit_web_view_can_go_forward(v->web)) {
             clear_focus(v);
+            crash_seen(v);
             webkit_web_view_go_forward(v->web);
         }
     } else if (!strcmp(op, "stop")) {

@@ -16,7 +16,9 @@
  *                  control {op,text,value}          (the host app's page controls)
  *                  files {id,names}                 (a file field's choice)
  *   view -> shell  ready  surface {w,h} with the memfd (SCM_RIGHTS)  frame {seq}
- *                  state {url,title,loading,focus,can_back,can_forward,zoom,edit,value,error}
+ *                  state {url,title,loading,focus,can_back,can_forward,zoom,edit,value,error,crashed}
+ *                    (crashed, only when true: the web process ended and the
+ *                    surface still holds the dead page; error says why)
  *                  call {id,cap,args}  dialog {id,kind,message,default}
  *                  menu {id,items}  choose-file {id,types,multiple}  blocked {uri}
  *                  found {count}  download {name,mime,ok}  cleared {ok}
@@ -268,11 +270,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: phone-webview [--gpu] [--memory-limit MB] [--cache-model viewer|browser|web] [--block RULES.json], with the shell's socket as fd 3\n");
         return 2;
     }
-    /* Without a GPU device in its sandbox WebKit paints on the CPU (its web
-     * processes inherit the setting); frames leave through shared memory
-     * either way. */
-    if (!gpu)
+    /* Without a GPU device in its sandbox WebKit paints on the CPU and
+     * composes with Mesa's software rasterizer (its web processes inherit
+     * the settings); frames leave through shared memory either way. Asked
+     * for, Mesa goes straight to it: the shared-memory compositor names no
+     * device, and Mesa 26 then tries Zink, whose Vulkan loader the phone
+     * has not (39 §14.29). */
+    if (!gpu) {
         g_setenv("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1", TRUE);
+        g_setenv("LIBGL_ALWAYS_SOFTWARE", "1", TRUE);
+    }
     if (!wpe_loader_init("libWPEBackend-fdo-1.0.so.1") || !wpe_fdo_initialize_shm()) {
         fprintf(stderr, "phone-webview: WPEBackend-fdo (shared memory) unavailable\n");
         return 1;
@@ -313,7 +320,8 @@ int main(int argc, char **argv) {
     g_signal_connect(webkit_network_session_get_default(), "download-started", G_CALLBACK(on_download), NULL);
     g_unix_fd_add(CTL, G_IO_IN | G_IO_HUP | G_IO_ERR, on_control, NULL);
     fprintf(stderr, "phone-webview: WPE WebKit %u.%u.%u, pages drawn on the %s, memory limit %d MB, cache %s\n",
-            webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version(), gpu ? "GPU" : "CPU",
+            webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version(),
+            gpu ? "GPU" : "CPU (composed by Mesa's software rasterizer)",
             memory_limit, cache);
     send_json("{\"t\":\"ready\"}");
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);

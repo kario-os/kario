@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/kario-os/kario/media"
 	"github.com/kario-os/kario/ui"
 )
 
@@ -151,6 +153,83 @@ func TestWebStateError(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// A page whose web process ended says why in place of its last frame (of
+// the dead page), and shows frames again once phone-webview has a new one.
+func TestWebCrashShowsWhy(t *testing.T) {
+	c := loopCore(t, t.TempDir())
+	dev, _ := DeviceByID("bar-t9")
+	s, err := media.NewSurface(8, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	f := media.NewFrame(8, 8)
+	f.Seq = 1
+	s.Publish(f)
+	const why = "This page crashed: Reloading it…"
+	var events []ui.WebState
+	err = c.onLoop(func() error {
+		a := webPage(c, "https://bing.com")
+		key := a.M.ID + "/page/web"
+		p := &webProc{app: a}
+		c.webviews[key] = &webView{proc: p, id: 1, key: key, src: "https://bing.com", file: s.File(), w: 8, h: 8, visible: true}
+		defer delete(c.webviews, key)
+		send := func(raw string) error {
+			var m webMsg
+			if err := json.Unmarshal([]byte(raw), &m); err != nil {
+				return err
+			}
+			c.webMessage(p, m, nil)
+			return nil
+		}
+		node := func() FrameNode {
+			for _, n := range c.Frame(dev).Body {
+				if n.Kind == ui.KindMedia && n.Fill {
+					return n
+				}
+			}
+			return FrameNode{Waiting: "(no web node)"}
+		}
+		if err := errors.Join(send(`{"t":"frame","view":1,"seq":1}`),
+			send(`{"t":"state","view":1,"url":"https://www.bing.com/","title":"Bing"}`)); err != nil {
+			return err
+		}
+		if n := node(); n.Image == nil {
+			return fmt.Errorf("a drawn page shows no frame: %+v", n)
+		}
+		if err := send(`{"t":"state","view":1,"url":"https://www.bing.com/","title":"Bing","loading":true,"error":"` + why + `","crashed":true}`); err != nil {
+			return err
+		}
+		if n := node(); n.Image != nil || n.Waiting != why {
+			return fmt.Errorf("after the crash the page shows a frame %v, %q; want %q", n.Image != nil, n.Waiting, why)
+		}
+		if ok, reason := c.WebPainted(); ok || !strings.Contains(reason, why) {
+			return fmt.Errorf("WebPainted after the crash: %v %q", ok, reason)
+		}
+		for len(a.out) > 0 {
+			if o := <-a.out; o.m.T == ui.MsgEvent && o.m.Event == ui.EventWeb {
+				var st ui.WebState
+				_ = json.Unmarshal([]byte(o.m.Value), &st)
+				events = append(events, st)
+			}
+		}
+		if err := errors.Join(send(`{"t":"frame","view":1,"seq":2}`),
+			send(`{"t":"state","view":1,"url":"https://www.bing.com/","title":"Bing","loading":true}`)); err != nil {
+			return err
+		}
+		if n := node(); n.Image == nil {
+			return fmt.Errorf("the reloaded page shows no frame: %+v", n)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 || events[len(events)-1].Error != why {
+		t.Fatalf("the app's web events %+v, want the last with error %q", events, why)
+	}
 }
 
 // A view that never drew (refused, or silent) is opened again on reload;

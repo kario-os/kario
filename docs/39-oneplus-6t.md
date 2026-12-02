@@ -1555,9 +1555,43 @@ Wi-Fi 的国家（2026-11-30，`shell/wifireg.go`，**未上真机**）：Shell 
 分清剩下几种原因靠的是什么（2026-11-30；**未上真机**）。开发机上用容器里的 phone-webview（WPE WebKit 2.48.3）照 6T 的 1026×1892、缩放 4.5 开页面：旧的边界下它只写 `bad view` 那一行，60 秒什么都不回；有了 `bounds.h` 它交出画面和第一帧（1026×1890）。
 
 - 页面开了 20 秒 phone-webview 一句话没回（卡住、崩了），页面写「网页视图 20 秒没有回应：日志在 /run/phone/webview.log」，Shell 的日志一行 `web view …: no answer from phone-webview in 20s; … ends: …`，带上 `webview.log` 最后几行。按刷新重新开，拒开的页面也一样。
-- `webview.log`：每起一次网页进程先有一行 `== <时间> <应用>: <命令>`；phone-webview 起来写 `WPE WebKit <版本>, pages drawn on the CPU, memory limit … MB`，每开一个页面 `view N: <宽>x<高> at <缩放>`，然后 `first frame`、`load finished`；证书错误那一行带证书的有效期和手机的日期（错误页灰色的一行也有）；网页进程退出写原因（`it crashed`、`it went over its memory limit`）。
+- `webview.log`：每起一次网页进程先有一行 `== <时间> <应用>: <命令>`；phone-webview 起来写 `WPE WebKit <版本>, pages drawn on the CPU (composed by Mesa's software rasterizer), memory limit … MB`，每开一个页面 `view N: <宽>x<高> at <缩放>`，然后 `first frame`、`load finished`；证书错误那一行带证书的有效期和手机的日期（错误页灰色的一行也有）；网页进程退出写原因（`it crashed`、`it went over its memory limit`），一分钟里第三次还有一行 `not reloaded: the web process ended 3 times within a minute`。
 - 时钟照样要紧：报告 011 打开 bing.com 时（15:37）时钟还在 2026-03-13，Wi-Fi 也还没连上（15:38 才连上）。现在这种页面写「网站的证书和手机的日期对不上：请检查日期和时间。」，下面一行是两个日期。开机对时另见 §14.10「时钟」。
 - `$W web-check`（第 0 步；只读）写进 `results/<这次>/web-check-<时间>.txt`：时钟（`timedatectl` 的 `NTPSynchronized`、timesyncd 最后几行）、网络和 DNS（`ip`、`resolv.conf`、`resolvectl query www.bing.com`）、沙箱外到 `www.bing.com:443` 的 https（`openssl s_client`，没有 openssl 就写没有）和证书的有效期、网页视图的文件（phone-webview、WPE、WPEBackend-fdo、libwpe、根证书和张数、gio 模块、WebKit 的进程、Mesa、字体）、Shell 日志里网页、内核和流量的行、`webview.log` 的最后 80 行。别的网站：`KARIO_WEB_SITE=<网站>` 写进套件的 `phone.env`。
+
+报告 016（img-016，带 paint-gpu）：网络是通的（`wget http://www.baidu.com`），浏览器还是打不开网页，`webview.log` 里是：
+
+```
+libEGL warning: egl: failed to create dri2 screen
+phone-webview: view 2: the web process ended: it crashed (0)
+MESA: error: ZINK: failed to load libvulkan.so.1
+```
+
+查到的（2026-12-01，读代码，在开发机的容器里重现；**未上真机**）：
+
+- 网页进程在沙箱里有的：网页 uid、新的挂载 / PID / IPC / UTS 命名空间、seccomp（拒掉的系统调用返回 `EPERM`）、rlimit（一个 uid 256 个进程和线程、一个进程 1024 个文件），Landlock（6T 的内核有，ABI 9）只放行代码目录（读、执行）、`/etc` 和 `/proc`（读）、自己的数据目录（读写）和 `/dev` 的 null、zero、random、urandom；没有 `/dev/dri`（SKU 的 `web_gpu = false`，开了也只放行渲染节点）、`/sys`、`/dev/shm`、`/run`。cgroup 给整棵网页进程树（视图、网页进程、网络进程）512 MB（2 GB 的内存档），WebKit 被告知 307 MB。
+- 6T 的 Mesa（oe-core 的 Mesa 26 加我们的选项）：softpipe、freedreno、virgl、zink，EGL 默认在 Wayland 平台；没有 LLVM（所以没有 llvmpipe），镜像里没有 Vulkan 加载器，Mesa 26 默认不带 EGL_WL_bind_wayland_display。
+- 那两行 EGL 的日志：WPEBackend-fdo 的共享内存合成器不告诉网页进程任何设备（没有 wl_drm、linux-dmabuf），Mesa 的 `eglInitialize` 先试硬件（没有设备），再试 Zink（要 `libvulkan.so.1`：「ZINK: failed to load libvulkan.so.1」「failed to create dri2 screen」），最后落到 softpipe，初始化成功。开发机上的容器（`webview/sandbox.Containerfile`：Mesa 26.0.5 照 6T 的选项编，只少了 freedreno）里按 Shell 的沙箱、不给 GPU 起 phone-webview，一字不差地出这两行，网页进程没崩，本机 https 页面照样画出来。所以它们不是崩溃的原因；报告里 ZINK 那行在崩溃之后，是重新起的网页进程打的。
+- softpipe 很慢：6T 的 1026×1892 在开发机的一个核上约 0.8 秒一帧（Debian 的 llvmpipe 几十毫秒），真机的核更慢，页面会长时间停在第一帧（白的）。
+- 内存：同一个容器里开真的网站（1026×1892、缩放 4.5），网页进程自己的匿名内存峰值 bing.com 约 750–830 MB、baidu.com 约 690 MB；456×512、缩放 2 时也有 455–665 MB。6T 上整棵树只有 512 MB，超了内核在 cgroup 里杀掉网页进程（SIGKILL），WebKit 报的正是「it crashed (0)」，不是「it went over its memory limit」（那是 WebKit 自己按 307 MB 结束的）。开发机的内存比 6T 大得多，WebKit 按物理内存定缓存，这些数偏大；这是现在最可能的原因，**未上真机**。
+- 容器里 baidu.com 在 1026×1892 下有两次网页进程真的崩了（没有内存上限，内核日志里也没有段错误），再开没崩；原因**未查明**。
+- 旧代码崩溃以后：重载两次，第三次换成「这个网页多次崩溃」的说明页，可说明页也要网页进程来画，起不来的网页进程就一直崩、一直重载；没提交就崩溃的页面，WebKit 的重新加载只起一个空白页。两种情况页面都是白的或停在死掉的页面上，没有一句话。
+
+改了（2026-12-01；`make web-sandbox-test` ✓，`TestWebCrashShowsWhy` ✓，旧代码都失败；**未上真机**）：
+
+- 不给 GPU 时 phone-webview 明确要 Mesa 的软件光栅器（`LIBGL_ALWAYS_SOFTWARE`），不再先试硬件和 Zink：`webview.log` 里没有了 ZINK、dri2 那两行，第一行写 `composed by Mesa's software rasterizer`（[14](14-tui-route-and-app-framework.md) §5）。
+- 网页进程崩溃时页面的位置写原因，不留白屏或死掉的页面：「这个网页崩溃了：正在重新加载…」，一分钟里第三次停下，写「这个网页多次崩溃：已停止重新加载。」，按刷新再试；没提交就崩溃的页面按它的地址重新打开，地址还在地址栏里。
+- 没改：llvmpipe（镜像要带 libLLVM，比 Mesa 别的部分大几倍，`phone-qemuarm64.yml`，机主定）；网页进程用 GPU（要 WPEBackend-fdo 的 EGL 导出，**未实现**）；内存上限按屏幕的像素调（等下面第 4、5 步的数）。
+
+复查（带这个改动的镜像，在上面第 0–7 步之外；**未上真机**）：
+
+1. 记下时间：`date '+%F %T'`。打开浏览器，输入 `bing.com`，确认，等 60 秒：记下页面出来用了几秒，或页面上写的话（拍照）。
+2. 地址栏输入 `baidu.com`，确认，等 60 秒，同样记下。
+3. `grep -c -e ZINK -e 'dri2 screen' /run/phone/webview.log` 是 0；`grep 'drawn on the' /run/phone/webview.log` 写着 `composed by Mesa's software rasterizer`。
+4. 网页进程结束了几次、为什么：`grep -e 'web process ended' -e 'not reloaded' /run/phone/webview.log`；内核有没有因为内存杀它：`dmesg | grep -i -e 'out of memory' -e oom-kill -e 'Killed process'`；网页进程那一组：`g=$(find /sys/fs/cgroup -type d -name 'com.phone.browser.web' | head -1); cat $g/memory.events $g/memory.peak`，记下 `oom_kill` 和峰值。
+5. 页面开着时：`for p in $(pidof WPEWebProcess WPENetworkProcess phone-webview); do grep -e Name -e RssAnon /proc/$p/status; done`，记下各自的 `RssAnon`。
+- 应该：bing.com、baidu.com 都画出来（可能要十几秒）；网页进程崩了的话页面写「这个网页崩溃了：正在重新加载…」或「这个网页多次崩溃：已停止重新加载。」，不是白屏。
+- 记到：本节的「**未上真机**」；第 1、2 步的秒数和页面；第 4 步的 `oom_kill`、dmesg 那几行和峰值、第 5 步的 RSS 交给机主（定内存上限、要不要 llvmpipe）。
 
 ### 14.30 定位：天气的「我的位置」、基带的 GPS 和网络定位（机主 2026-11-28；报告 011 上第 1 步对了，其余**未上真机**）
 
