@@ -2,6 +2,7 @@ package shell
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -9,12 +10,41 @@ import (
 // starts and leaves running, each the way its own stop does, and it waits
 // for each, so that a Shell that shuts down and goes on in the same
 // process (the end-to-end tests, a restart in place) leaves none behind.
-// Shutdown may run off the loop (phone-shell's SIGTERM handler), so the
-// helpers are kept in a set with a lock of its own and Shutdown touches
-// none of their other state: each one's end on the loop (usbHelperEnded,
-// webProcEnded, a compile's) tidies up after it, and nothing starts again
-// once the Shell is stopping. The renderer is its starter's (StartGUI):
-// every one closes it, and Close waits.
+// Shutdown may run off the loop (Terminate, when the loop is stuck), so
+// the helpers are kept in a set with a lock of its own and Shutdown
+// touches none of their other state: each one's end on the loop
+// (usbHelperEnded, webProcEnded, a compile's) tidies up after it, and
+// nothing starts again once the Shell is stopping. The renderer is its
+// starter's (StartGUI): every one closes it, and Close waits.
+
+// terminateWait is how long Terminate waits for the loop to take its
+// Shutdown: a loop that has not turned for as long is stuck (loopwatch.go).
+var terminateWait = loopStuck
+
+// Terminate is Shutdown for a caller off the loop (phone-shell's SIGTERM
+// handler); it returns once the Shell has shut down. Shutdown reads and
+// writes the loop's state (the apps, the data usage it counts last), so it
+// runs on the loop. A stuck loop would never run it, and on the phone the
+// apps are in scopes of their own, which outlive the Shell: once the loop
+// has not taken it for terminateWait, it runs where it is.
+func (c *Core) Terminate() {
+	var taken atomic.Bool
+	done := make(chan struct{})
+	shutdown := func() {
+		if taken.CompareAndSwap(false, true) {
+			c.Shutdown()
+			close(done)
+		}
+	}
+	// Post waits while the loop's queue is full.
+	go c.Post(shutdown)
+	select {
+	case <-done:
+	case <-time.After(terminateWait):
+		shutdown()
+		<-done
+	}
+}
 
 // killedWait is how long a killed helper may take to be gone: one in
 // uninterruptible I/O cannot end at once.

@@ -858,13 +858,13 @@ func shellMain() {
 	}
 	// phone-shell --dump asks the running shell for its state.
 	_ = os.WriteFile(shell.PIDPath(runDir), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
-	// A stop (systemd, timeout) ends the apps through the shell: with the fd
-	// store the unit leaves them running (KillMode=process) for a restart.
+	// A stop (systemd, timeout) ends the apps through the shell: on the phone
+	// they are in scopes of their own, which the unit's stop does not reach.
 	term := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM)
 	go func() {
 		<-term
-		core.Shutdown()
+		core.Terminate()
 		stopTrace()
 		os.Exit(143)
 	}()

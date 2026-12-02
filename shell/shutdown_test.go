@@ -330,12 +330,15 @@ func TestShutdownEndsHelpers(t *testing.T) {
 		}
 	})
 
-	// phone-shell's SIGTERM handler shuts down off the loop, which goes on
-	// meanwhile: the helpers' ends reach it while Shutdown waits.
+	// phone-shell's SIGTERM handler shuts down off the loop when the loop
+	// is stuck (Terminate): the helpers end without it.
 	t.Run("off the loop", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("the helpers run without phone-sandbox, which root refuses")
 		}
+		saved := terminateWait
+		terminateWait = 100 * time.Millisecond
+		t.Cleanup(func() { terminateWait = saved })
 		bin := t.TempDir()
 		usbPid := standIn(t, filepath.Join(bin, usbHelperProgram), "", "exec "+cat+" <&4 >/dev/null\n")
 		webview := filepath.Join(t.TempDir(), "phone-webview")
@@ -352,7 +355,14 @@ func TestShutdownEndsHelpers(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		checkShutdown(t, c.Shutdown, before, usbPid(), webPid())
+		stuck, free := make(chan struct{}), make(chan struct{})
+		defer close(free)
+		c.Post(func() {
+			close(stuck)
+			<-free
+		})
+		<-stuck
+		checkShutdown(t, c.Terminate, before, usbPid(), webPid())
 	})
 }
 

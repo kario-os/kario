@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -404,6 +405,8 @@ type Core struct {
 	dev     devLink
 	jsc     jsCache
 	helpers helperSet
+
+	shutdownMu sync.Mutex
 	// protos: the protocol's majors spoken, nil for protoVersions (tests);
 	// frames the same of the renderer protocol's (frameVersions).
 	protos []protoVersion
@@ -2346,8 +2349,11 @@ func (c *Core) popOverlay(o overlay) {
 const stopGrace = 3 * time.Second
 
 // Shutdown stops app processes, the Shell's helper processes and media
-// subscriptions; the helpers are gone when it returns.
+// subscriptions; the helpers are gone when it returns. Call it on the
+// loop, or once no loop turns (Terminate); calls take turns.
 func (c *Core) Shutdown() {
+	c.shutdownMu.Lock()
+	defer c.shutdownMu.Unlock()
 	c.stopping.Store(true)
 	c.harvestTraffic()
 	for _, s := range c.subs {
