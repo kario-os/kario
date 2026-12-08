@@ -1,0 +1,28 @@
+# The web view on QEMU as the OnePlus 6T runs it (make yocto-web-test,
+# 40-testing.md §15): the image's own WPE WebKit, Mesa and libraries, built
+# for the 6T's CPU (its tune, through meta-phone-webtest: the phone's
+# builds, the same sstate as phone-fajita.yml's) with the 6T's Mesa
+# (freedreno added before webview.yml's additions, as phone-fajita.yml has
+# it), on a QEMU CPU of the same architecture level (Armv8.2-A, as the Kryo
+# 385) and the phone's eight cores (WebKit's and Mesa's thread pools follow
+# them).
+#   make yocto-web-test WORK=$HOME/yocto/gui-work
+header:
+  version: 14
+  includes:
+    - yocto/kas/webview.yml
+
+repos:
+  kario:
+    layers:
+      yocto/meta-phone-webtest:
+
+local_conf_header:
+  # After "qemu" (QB_MEM) and before "zz-web" (Mesa's additions): kas
+  # writes these sections in the order of their names.
+  webtest-6t: |
+    QB_CPU:forcevariable = "-cpu cortex-a76"
+    QB_SMP:forcevariable = "-smp 8"
+    QB_MEM = "-m 2048"
+    PACKAGECONFIG:append:pn-mesa = " freedreno"
+    IMAGE_ROOTFS_EXTRA_SPACE = "262144"
