@@ -1,0 +1,14 @@
+# The emulator's reference boot chain (43-phone-partitions.md §8.8.4):
+# U-Boot with Kario's verified A/B boot (kario_boot,
+# yocto/meta-phone/recipes-bsp/u-boot) for QEMU's firmware, which
+# make yocto-uboot-test builds and boots on a disk laid out like the
+# reference phones' (yocto/qemu-uboot.sh). Nothing else in the build
+# changes: the image, its disk and the runqemu path stay as they are.
+header:
+  version: 14
+
+local_conf_header:
+  uboot-qemu: |
+    PHONE_UBOOT_KARIO = "1"
+    # One commit of U-Boot's history, not all of it.
+    BB_GIT_SHALLOW:pn-u-boot = "1"

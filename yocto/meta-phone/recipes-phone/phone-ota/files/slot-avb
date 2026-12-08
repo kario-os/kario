@@ -1,0 +1,26 @@
+# Sourced by phone-initramfs' /init (slot-init): a slot's vbmeta image
+# (Android Verified Boot 2.0, 43-phone-partitions.md §7.1), which phone-avb
+# checks before the slot is mapped.
+
+# avb_check <slot> <descriptor> <vbmeta>: whether slot <slot>'s vbmeta is
+# signed with Kario's AVB key, its rollback index not below the minimum
+# kept beside it (rollback_index), and its root's hashtree descriptor
+# <descriptor>, whose signature open_slot has checked. The good slot, the
+# one marked good after it came up healthy, raises the minimum to its own
+# index. A slot written before vbmeta images passes only while no minimum
+# above 0 is kept. Without <vbmeta> (where the boot image carries the
+# descriptor, slots=abl) there is nothing to check here.
+# shellcheck disable=SC2154 # slot-abl, sourced first, sets root_part
+avb_check() {
+	[ -n "$3" ] || return 0
+	raise=
+	if [ "$1" = "$(sed -n 's/^good=\([ab]\)$/\1/p' "${3%/*}/boot" 2> /dev/null)" ]; then
+		raise=-raise
+	fi
+	if ! out=$(phone-avb check ${raise:+"$raise"} -key /etc/phone/avb.pub.pem -rollback "${3%/*}/rollback_index" \
+		-partition "$root_part" -verity "$2" "$3" 2>&1); then
+		log "slot $1: ${out#phone-avb: }"
+		return 1
+	fi
+	log "slot $1: $out"
+}
